@@ -224,3 +224,12 @@ Expected result: all tests pass.
 Author: [tardmiv1c](https://github.com/tardmiv1c). Developed with AI agents:
 - **Codex** (OpenAI): the concept, the book *AI Software Engineering* and the functional core approach that the kit is based on
 - **Claude Code** (Anthropic): the kit itself
+
+Main source of the book: the whitepapers of the [5-Day AI Agents: Intensive Vibe Coding Course with Google](https://blog.google/innovation-and-ai/technology/developers-tools/ai-agents-intensive-recap-2026/) (Google and Kaggle, June 2026):
+- *The New SDLC With Vibe Coding*
+- *Agent Tools & Interoperability*
+- *Agent Skills*
+- *Vibe Coding Agent Security and Evaluation*
+- *Spec-Driven Production Grade Development in the Age of Vibe Coding*
+
+Google and Kaggle are not affiliated with this project.
