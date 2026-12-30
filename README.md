@@ -2,6 +2,11 @@
 
 agai-kit is a development standard for building any IT system with AI agents. A main agent walks the project through a fixed checklist of stages, from requirements to release, and asks you questions along the way. It delegates drafting and reviews to subagents. Stages cannot be skipped until you approve them.
 
+**The name** is pronounced *ağai-kit* (ah-GHAH-ee-kit; the Azerbaijani *ğ* is a soft "gh"). It is a play on words:
+- **ağa**: a respectful form of address in Azerbaijani, like "sir"
+- **AG**: the first two letters are also the initials of AIST Group
+- **AI** + **kit**: what it is
+
 ## The short version
 
 ```sh
