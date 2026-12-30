@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+"""ai-gate: deterministic lifecycle and task gate keeper. Agents cannot talk it into anything.
+
+    ai-gate status                         # where the project is, what blocks it, what to do next
+    ai-gate questions S1                   # the checklist of questions for a stage
+    ai-gate start S1                       # create the stage document from its template
+    ai-gate check S2 | T-001               # exit 1 with reasons if the gate is not satisfied
+    ai-gate request-approval S1 | T-001 spec|plan|review    # agent: ask the human (proxy-approves in bench mode)
+    ai-gate approve S1 --by NAME           # HUMAN ONLY: approve the current content (hash-pinned)
+    ai-gate approve T-001 spec --by NAME
+    ai-gate waive S3 --by NAME --reason "…"   # HUMAN ONLY: explicit, recorded exception
+    ai-gate adopt --by NAME --reason "…"   # HUMAN ONLY: accept agai.toml (existing code as baseline, process paths)
+    ai-gate guard-edit PATH                # may this file be edited now? (used by hooks)
+    ai-gate hook-claude                    # Claude Code PreToolUse hook (JSON on stdin, exit 2 = block)
+    ai-gate hook-prompt                    # Claude Code hook for the typed /agk- commands below (JSON on stdin)
+    ai-gate pre-commit                     # git pre-commit hook (any AI tool, any human)
+    ai-gate ci [--range BASE..HEAD]        # the same rules for every commit of a range (GitLab range is automatic)
+
+Approvals live in docs/approvals.jsonl (append-only). Each one pins the sha256 of the approved content.
+If the content changes later, the approval no longer counts and the gate is closed again.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tomllib
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Final
+
+LEDGER: Final = "docs/approvals.jsonl"
+CONFIG: Final = "agai.toml"
+DESIGN: Final = frozenset({"S0", "S1", "S2", "S3", "S4"})
+DEFAULTS: Final[dict[str, dict[str, object]]] = {
+    "documents": {"decisions": [], "plan": []},
+    "paths": {"process": []},
+    "evidence": {"levels": ["source", "package", "installed", "field"], "release_requires": ["source"]},
+    "limits": {"state_files": ["PROJECT.md", "docs/*.md"], "max_kb": 128},
+}
+KNOWN_DOCUMENTS: Final[dict[str, tuple[str, ...]]] = {   # listed in agai.toml when an existing project has them
+    "decisions": ("DECISIONS.md",), "plan": ("PLAN.md", "ROADMAP.md"), "process": ("ISSUES.md", "CHANGELOG.md"),
+}
+MIN_SOURCE_FILES: Final = 5
+SOURCE_SUFFIXES: Final = frozenset(
+    ".py .js .jsx .ts .tsx .mjs .cjs .vue .svelte .go .rs .java .kt .kts .scala .c .h .cc .cpp .hpp .cs .fs .php .rb "
+    ".swift .m .mm .dart .ex .exs .erl .hs .ml .clj .lua .pl .r .jl .sh .sql .html .css .scss .zig .nim".split())
+TASK_ORDER: Final = ("planned", "implementing", "reviewing", "publishing", "done")
+HUMAN_COMMANDS: Final = frozenset({"agk-approve", "agk-waive", "agk-adopt", "agk-help"})
+SPEC_TEMPLATE: Final = "Spec: inline below / specs/<name>.md"      # templates/task.md
+TASK_GATES: Final = ("spec", "plan", "review")
+PROCESS_PREFIXES: Final = ("docs/", "adr/", "tasks/", "specs/", "prototypes/")
+KIT_PATHS: Final = (
+    "AGENTS.md", "PROJECT.md", "CLAUDE.md", "GEMINI.md", "README.md", ".gitignore", ".graphifyignore",
+    CONFIG, ".agai-kit/", ".ai-kit/", ".claude/", ".agents/", ".githooks/",
+    "templates/project/", "templates/sdlc/", "templates/task.md", "templates/adr.md",
+)  # ".ai-kit/" is the folder name before the rename; "agai-kit update" removes it
+TODO: Final = re.compile(r"\bTODO\b")
+TASK_ID: Final = re.compile(r"\bT-\d{3}\b")
+AC_ID: Final = re.compile(r"\bAC\d+\b")
+
+
+@dataclass(frozen=True, slots=True)
+class Gate:
+    ok: bool
+    reasons: tuple[str, ...]
+
+
+# ----------------------------------------------------------------------------- pure helpers
+
+
+def normalize(text: str) -> str:
+    return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).strip() + "\n"
+
+
+def sha(text: str) -> str:
+    return hashlib.sha256(normalize(text).encode()).hexdigest()
+
+
+def md_sections(text: str) -> dict[str, str]:
+    """'## Heading' -> body (until the next '## ')."""
+    out: dict[str, str] = {}
+    current: str | None = None
+    lines: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if current is not None:
+                out[current] = "\n".join(lines).strip()
+            current, lines = line[3:].strip(), []
+        elif current is not None:
+            lines.append(line)
+    if current is not None:
+        out[current] = "\n".join(lines).strip()
+    return out
+
+
+def field(text: str, name: str) -> str:
+    m = re.search(rf"^{re.escape(name)}:[ \t]*(.*)$", text, re.MULTILINE)
+    return m.group(1).strip() if m else ""
+
+
+def strip_comments(text: str) -> str:
+    return re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+
+
+def glob_to_regex(pattern: str) -> re.Pattern[str]:
+    out = ""
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif pattern.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif pattern[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif pattern[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(pattern[i]), i + 1
+    return re.compile(out + ("(?:/.*)?" if not pattern.endswith("*") else "") + r"\Z")
+
+
+def matches_any(path: str, patterns: tuple[str, ...]) -> bool:
+    # removeprefix, not lstrip: lstrip("./") also eats the leading dot of ".python-version" or ".gitignore".
+    return any(glob_to_regex(p.strip("`").removeprefix("./")).match(path) for p in patterns)
+
+
+def bullet_list(text: str, label: str) -> tuple[str, ...]:
+    """Bullets under a 'Label:' line, until the next blank line or label."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip().lower().startswith(label.lower()):
+            items: list[str] = []
+            for nxt in lines[i + 1:]:
+                s = nxt.strip()
+                if not s:
+                    if items:
+                        break
+                    continue
+                if not s.startswith("- "):
+                    break
+                items.append(s[2:].split(" (")[0].split(" — ")[0].strip())
+            return tuple(it for it in items if it and it not in {"...", "none"})
+    return ()
+
+
+def strs(stage: dict[str, object], key: str) -> list[str]:
+    value = stage.get(key, [])
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def is_product_path(rel: str, process: tuple[str, ...] = ()) -> bool:
+    own = any(rel == k or (k.endswith("/") and rel.startswith(k)) for k in KIT_PATHS)
+    return not (rel.startswith(PROCESS_PREFIXES) or own or matches_any(rel, process))
+
+
+def decides(entry: dict[str, str], gate: str) -> bool:
+    """A waiver covers the gate it names. Entries written before waivers had a scope cover every gate of the target."""
+    return entry["gate"] == gate or (entry["gate"] == "waive" and entry.get("scope", gate) == gate)
+
+
+def source_files(tracked: list[str]) -> list[str]:
+    """Tracked source code that is not the kit's own."""
+    return [f for f in tracked if Path(f).suffix.lower() in SOURCE_SUFFIXES and is_product_path(f)]
+
+
+def has_working_code(tracked: list[str]) -> bool:
+    """True for a project that is already being developed; a fresh scaffold has only a file or two."""
+    return len(source_files(tracked)) >= MIN_SOURCE_FILES
+
+
+def as_existing(text: str, present: Callable[[str], bool]) -> str:
+    """agai.toml switched to an existing project, naming the documents it already has where none are listed."""
+    text = re.sub(r'(?m)^mode\s*=\s*"new"', 'mode = "existing"', text, count=1)
+    for key, names in KNOWN_DOCUMENTS.items():
+        found = json.dumps([n for n in names if present(n)])
+        text = re.sub(rf"(?m)^{key}\s*=\s*\[\s*\]", f"{key} = {found}", text, count=1)
+    return text
+
+
+class ConfigError(Exception):
+    """agai.toml cannot be used. Gates stay closed until it is fixed."""
+
+
+def parse_config(text: str) -> dict[str, dict[str, object]]:
+    """agai.toml over the defaults, type-checked. An absent file means the defaults."""
+    try:
+        raw = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{CONFIG}: {exc}") from exc
+    mode = raw.get("mode", "new")
+    if mode not in {"new", "existing"}:
+        raise ConfigError(f'{CONFIG}: mode must be "new" or "existing"')
+    out: dict[str, dict[str, object]] = {"": {"mode": mode}}
+    for section, defaults in DEFAULTS.items():
+        given = raw.get(section, {})
+        if not isinstance(given, dict):
+            raise ConfigError(f"{CONFIG}: [{section}] must be a table")
+        out[section] = {}
+        for key, default in defaults.items():
+            value = given.get(key, default)
+            if isinstance(default, list):
+                valid = isinstance(value, list) and all(isinstance(v, str) and v.strip() for v in value)
+            else:
+                valid = isinstance(value, int) and not isinstance(value, bool) and value > 0
+            if not valid:
+                raise ConfigError(f"{CONFIG}: [{section}] {key} must be "
+                                  f"{'a list of non-empty strings' if isinstance(default, list) else 'a positive number'}")
+            out[section][key] = value
+    unknown = set(strs(out["evidence"], "release_requires")) - set(strs(out["evidence"], "levels"))
+    if unknown:
+        raise ConfigError(f"{CONFIG}: [evidence] release_requires has unknown levels: {', '.join(sorted(unknown))}")
+    return out
+
+
+def table_rows(body: str) -> dict[str, tuple[str, str]]:
+    """'| name | status | evidence |' -> {name: (status, evidence)}."""
+    rows = [[c.strip() for c in line.strip().strip("|").split("|")] for line in body.splitlines() if line.strip().startswith("|")]
+    return {r[0].strip("`").lower(): (r[1], r[2]) for r in rows if len(r) >= 3}
+
+
+def release_reasons(secs: dict[str, str], levels: list[str], required: list[str]) -> list[str]:
+    """A release names exactly what was built, and says how far that build was proven and what was not."""
+    reasons: list[str] = []
+    build = secs.get("Build", "")
+    commit = field(build, "Commit")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        reasons.append("Build: 'Commit:' must be the full 40-character commit ID")
+    artifacts = bullet_list(build, "Artifacts:")
+    shas = [m.group(1) for a in artifacts if (m := re.search(r"\bsha256:([0-9a-f]{64})\b", a))]
+    if not shas and not any(re.match(r"NOT APPLICABLE: \S", a) for a in artifacts):
+        reasons.append("Build: list each artifact as '- <name> sha256:<64 hex>', or '- NOT APPLICABLE: <reason>'")
+    if len(shas) != len(artifacts) and shas:
+        reasons.append("Build: every listed artifact needs its sha256")
+    identities = [x[:12] for x in [commit, *shas] if len(x) >= 40]
+    rows = table_rows(secs.get("Evidence levels", ""))
+    unproven = secs.get("Not proven", "").lower()
+    for level in levels:
+        status, evidence = rows.get(level.lower(), ("", ""))
+        if status == "PASS":
+            if not any(i in evidence for i in identities):
+                reasons.append(f"evidence level '{level}' is PASS but its evidence does not name this build "
+                               "(first 12+ characters of the commit or an artifact sha256)")
+        elif level in required:
+            reasons.append(f"evidence level '{level}' must be PASS for a release (is '{status or 'missing'}')")
+        elif status not in {"FAIL", "BLOCKED", "NOT CHECKED"} and not re.match(r"NOT APPLICABLE\b.*\w", status):
+            reasons.append(f"evidence level '{level}' has no valid status (is '{status or 'missing'}')")
+        elif not status.startswith("NOT APPLICABLE") and not re.search(rf"\b{re.escape(level.lower())}\b", unproven):
+            reasons.append(f"evidence level '{level}' is {status}; say what that leaves open under '## Not proven'")
+    return reasons
+
+
+NOT_ADOPTED: Final = (f"{CONFIG} says this is an existing project, but no human has adopted its current settings "
+                      "(human types: /agk-adopt <reason>)")
+
+
+# ----------------------------------------------------------------------------- project model (reads files)
+
+
+class Project:
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        kit = root / ".agai-kit" / "lifecycle.toml"
+        if not kit.is_file():     # run from a kit checkout, for example in CI where .agai-kit/ is not committed
+            kit = Path(__file__).resolve().parents[1] / "core" / "lifecycle" / "lifecycle.toml"
+        self.lifecycle = tomllib.loads(kit.read_text(encoding="utf-8"))
+        self.stages: list[dict[str, object]] = list(self.lifecycle["stage"])
+        self.config = parse_config(self.read(CONFIG) or "")
+        self.adopted = self.approval("BASELINE", "adopt", sha(self.baseline_subject())) is not None
+        self.baseline = self.adopted and self.config[""]["mode"] == "existing"
+        self.process = self.process_paths() if self.adopted else ()
+
+    # -- agai.toml
+    def baseline_subject(self) -> str:
+        """The settings that widen what may change without a task. Adoption pins exactly these."""
+        return json.dumps({k: self.config[k] for k in ("", "documents", "paths")}, sort_keys=True)
+
+    def process_paths(self) -> tuple[str, ...]:
+        docs = self.config["documents"]
+        listed = [*strs(docs, "decisions"), *strs(docs, "plan"), *strs(self.config["paths"], "process")]
+        return tuple(x.rstrip("/") for x in listed)
+
+    def is_product(self, rel: str) -> bool:
+        return is_product_path(rel, self.process)
+
+    def oversized(self) -> list[str]:
+        limit = int(str(self.config["limits"]["max_kb"]))
+        files = {p for pattern in strs(self.config["limits"], "state_files") for p in self.root.glob(pattern) if p.is_file()}
+        return [f"{p.relative_to(self.root).as_posix()} is {p.stat().st_size // 1024} KB (limit {limit} KB)"
+                for p in sorted(files) if p.stat().st_size > limit * 1024]
+
+    # -- files
+    def read(self, rel: str) -> str | None:
+        p = self.root / rel
+        return p.read_text(encoding="utf-8") if p.is_file() else None
+
+    def ledger(self) -> list[dict[str, str]]:
+        text = self.read(LEDGER) or ""
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    def approval(self, target: str, gate: str, digest: str) -> str | None:
+        """Return who approved this exact content, or None."""
+        for entry in reversed(self.ledger()):
+            if entry["target"] == target and decides(entry, gate):
+                return entry["by"] if entry["gate"] == "waive" or entry["sha256"] == digest else None
+        return None
+
+    def waived(self, target: str, gate: str) -> bool:
+        """True when the latest ledger entry deciding this gate is a human waiver."""
+        for entry in reversed(self.ledger()):
+            if entry["target"] == target and decides(entry, gate):
+                return entry["gate"] == "waive"
+        return False
+
+    def profile(self) -> str:
+        value = field(strip_comments(self.read("docs/00-intake.md") or ""), "Profile")
+        return value.split()[0] if value else ""
+
+    def milestone(self) -> str:
+        plan = md_sections(self.read("docs/04-plan.md") or "")
+        return field(plan.get("Current milestone", ""), "Milestone") or "M1"
+
+    def milestone_tasks(self) -> tuple[str, ...]:
+        plan = md_sections(self.read("docs/04-plan.md") or "")
+        return tuple(dict.fromkeys(TASK_ID.findall(plan.get("Current milestone", ""))))
+
+    def task_path(self, task_id: str) -> Path | None:
+        found = sorted((self.root / "tasks").glob(f"{task_id}*.md"))
+        return found[0] if found else None
+
+    def stage(self, sid: str) -> dict[str, object]:
+        for s in self.stages:
+            if s["id"] == sid:
+                return s
+        raise SystemExit(f"ai-gate: unknown stage {sid}")
+
+    def artifact(self, stage: dict[str, object]) -> str | None:
+        art = stage.get("artifact")
+        return str(art).replace("{milestone}", self.milestone()) if art else None
+
+    # -- stage content
+    def stage_subject(self, stage: dict[str, object]) -> str:
+        art = self.artifact(stage)
+        text = (self.read(art) or "") if art else ""
+        if stage.get("include_adrs"):
+            text += "".join(p.read_text(encoding="utf-8") for p in sorted((self.root / "adr").glob("ADR-*.md")))
+        if stage["id"] == "S5":
+            text += "".join(self.task_subject(t, "review") for t in self.milestone_tasks())
+        return text
+
+    def ids_in(self, sid: str, pattern: str) -> set[str]:
+        art = self.artifact(self.stage(sid))
+        return set(re.findall(pattern, strip_comments(self.read(art) or ""))) if art else set()
+
+    def stage_content_reasons(self, stage: dict[str, object]) -> list[str]:
+        sid = str(stage["id"])
+        reasons: list[str] = []
+        art = self.artifact(stage)
+        if art:
+            raw = self.read(art)
+            if raw is None:
+                return [f"{art} does not exist (run: ai-gate start {sid})"]
+            text = strip_comments(raw)
+            secs = md_sections(text)
+            required = strs(stage, "sections")
+            if self.profile() == "critical":
+                required += strs(stage, "sections_critical")
+            for name in required:
+                body = secs.get(name)
+                if body is None:
+                    reasons.append(f"section '## {name}' is missing")
+                elif not body.strip():
+                    reasons.append(f"section '## {name}' is empty")
+                elif self.profile() == "critical" and "N/A unless the profile is critical" in body:
+                    reasons.append(f"section '## {name}' is required for the critical profile")
+            todo = sorted({n for n, b in secs.items() if TODO.search(b)})
+            if todo or TODO.search(text.split("## ", 1)[0]):
+                reasons.append(f"TODO left in: {', '.join(todo) or 'header'}")
+            if stage.get("review") and "PASS" not in field(text, "Review verdict"):
+                reasons.append("no reviewer PASS ('Review verdict: PASS'); use the reviewer role")
+            for pat in strs(stage, "id_patterns"):
+                if not re.search(str(pat), text):
+                    reasons.append(f"no requirement IDs matching {pat}")
+            if sid == "S0" and self.profile() not in self.lifecycle["profiles"]:
+                reasons.append(f"Profile must be one of {self.lifecycle['profiles']}")
+            if stage.get("trace_from"):
+                wanted = self.ids_in("S1", r"\bFR-\d+\b") | (self.ids_in("S1", r"\bNFR-\d+\b") if sid == "S2" else set())
+                missing = sorted(i for i in wanted if not re.search(rf"\b{re.escape(i)}\b", text))
+                if missing:
+                    reasons.append(f"requirements not traced here: {', '.join(missing)}")
+            if stage.get("include_adrs"):
+                for p in sorted((self.root / "adr").glob("ADR-*.md")):
+                    if field(p.read_text(encoding="utf-8"), "Status") not in {"accepted", "superseded", "rejected", "deprecated"}:
+                        reasons.append(f"{p.name} is not decided (Status must be accepted/superseded/rejected/deprecated)")
+            if stage.get("build_evidence"):
+                evidence = self.config["evidence"]
+                reasons += release_reasons(secs, strs(evidence, "levels"), strs(evidence, "release_requires"))
+                commit = field(secs.get("Build", ""), "Commit")
+                if re.fullmatch(r"[0-9a-f]{40}", commit) and not is_ancestor(self.root, commit, "HEAD"):
+                    reasons.append(f"Build: commit {commit[:12]} is not in the history of HEAD")
+        if stage.get("tasks_for_current_milestone"):
+            tasks = self.milestone_tasks()
+            if not tasks:
+                reasons.append("no tasks listed under '## Current milestone'")
+            reasons += [f"{t}: no task file in tasks/ (skill: agk-new-task)" for t in tasks if self.task_path(t) is None]
+        if stage.get("milestone_tasks_done"):
+            if not self.milestone_tasks():
+                reasons.append("no milestone tasks: list them in docs/04-plan.md under '## Current milestone'")
+            for t in self.milestone_tasks():
+                g = self.task_gate(t)
+                status = self.task_status(t)
+                if status != "done":
+                    reasons.append(f"{t} is '{status}', not done")
+                elif not g.ok:
+                    reasons += [f"{t}: {r}" for r in g.reasons]
+        return reasons
+
+    def stage_gate(self, stage: dict[str, object]) -> Gate:
+        if stage.get("open_ended"):
+            return Gate(False, ("open-ended: feedback loop (skill: agk-feedback-routing)",))
+        sid = str(stage["id"])
+        if self.baseline and sid in DESIGN:
+            return Gate(True, ())
+        # a human waiver is the recorded exception to the content checks, as for tasks
+        reasons = [] if self.waived(sid, "stage") else self.stage_content_reasons(stage)
+        if self.approval(sid, "stage", sha(self.stage_subject(stage))) is None:
+            reasons.append(f"human approval missing or outdated (human types: /agk-approve {sid})")
+        return Gate(not reasons, tuple(reasons))
+
+    def current_stage(self) -> tuple[dict[str, object], dict[str, Gate]]:
+        gates: dict[str, Gate] = {}
+        current: dict[str, object] | None = None
+        for s in self.stages:
+            gates[str(s["id"])] = self.stage_gate(s)
+            if current is None and not gates[str(s["id"])].ok:
+                current = s
+        return (current or self.stages[-1]), gates
+
+    def design_done(self) -> bool:
+        return all(self.stage_gate(s).ok for s in self.stages if s["id"] in DESIGN)
+
+    # -- tasks
+    def task_text(self, task_id: str) -> str:
+        p = self.task_path(task_id)
+        return p.read_text(encoding="utf-8") if p else ""
+
+    def task_status(self, task_id: str) -> str:
+        return field(self.task_text(task_id), "Status").split(" ")[0]
+
+    def task_subject(self, task_id: str, gate: str) -> str:
+        secs = md_sections(self.task_text(task_id))
+        names = {
+            "spec": ("Goal", "Scope", "Spec", "Acceptance criteria", "User story", "Scenarios"),
+            "plan": ("Planning",),
+            "review": ("Implementation", "Review"),
+        }[gate]
+        return "\n".join(f"## {n}\n{secs.get(n, '')}" for n in names)
+
+    def task_content_reasons(self, task_id: str, gate: str) -> list[str]:
+        text = self.task_text(task_id)
+        if not text:
+            return [f"{task_id}: task file not found"]
+        secs = md_sections(strip_comments(text))
+        reasons: list[str] = []
+        if gate in {"spec", "plan", "review"}:
+            if not AC_ID.search(secs.get("Acceptance criteria", "")) or "AC1: ..." in secs.get("Acceptance criteria", ""):
+                reasons.append("no acceptance criteria (AC1, AC2 …)")
+            if not bullet_list(secs.get("Scope", ""), "Allowed files"):
+                reasons.append("no 'Allowed files' listed in Scope")
+        if gate in {"plan", "review"} and self.approval(task_id, "spec", sha(self.task_subject(task_id, "spec"))) is None:
+            reasons.append("spec not approved for the current content")
+        if gate == "plan" and "1. ..." in secs.get("Planning", ""):
+            reasons.append("plan steps are still placeholders")
+        if gate == "review":
+            if self.approval(task_id, "plan", sha(self.task_subject(task_id, "plan"))) is None:
+                reasons.append("plan not approved for the current content")
+            review = secs.get("Review", "")
+            rows = [r for r in review.splitlines() if re.match(r"^\|\s*AC\d+", r)]
+            if not rows:
+                reasons.append("check report has no AC rows")
+            bad = [r.split("|")[1].strip() for r in rows if not re.search(r"\|\s*(PASS|NOT APPLICABLE[^|]*\S)\s*\|", r)]
+            if bad:
+                reasons.append(f"ACs not PASS in the check report: {', '.join(bad)}")
+            after = review.split("Reviewer verdict", 1)[1] if "Reviewer verdict" in review else ""
+            verdict = after.split(":", 1)[-1].strip().split("\n\n", 1)[0]
+            if not re.search(r"\bPASS\b", verdict) or re.search(r"\bBLOCK\b", verdict.split("\n", 1)[0]):
+                reasons.append("no reviewer PASS (Review → 'Reviewer verdict')")
+            validation = secs.get("Implementation", "").split("Validation", 1)[-1]
+            if "- none" in validation.split("\n\n")[0] or not validation.strip():
+                reasons.append("no validation evidence in Implementation")
+        return reasons
+
+    def task_gate(self, task_id: str) -> Gate:
+        status = self.task_status(task_id)
+        if status not in TASK_ORDER and status != "blocked":
+            return Gate(False, (f"unknown status '{status}'",))
+        level = TASK_ORDER.index(status) if status in TASK_ORDER else 0
+        reasons: list[str] = []
+        needed = (("spec", 1), ("plan", 1), ("review", 3))
+        for gate, from_level in needed:
+            if level >= from_level:
+                if self.approval(task_id, gate, sha(self.task_subject(task_id, gate))) is None:
+                    reasons.append(f"Status '{status}' requires a human '{gate}' approval of the current content "
+                                   f"(human types: /agk-approve {task_id} {gate})")
+                if not self.waived(task_id, gate):  # a human waiver is the recorded exception to the content checks
+                    reasons += [f"{gate}: {r}" for r in self.task_content_reasons(task_id, gate) if "not approved" not in r]
+        if status == "done" and "- none" in md_sections(self.task_text(task_id)).get("Publishing", "").split("Commits:", 1)[-1][:80]:
+            reasons.append("Status 'done' but no commit recorded under Publishing")
+        return Gate(not reasons, tuple(dict.fromkeys(reasons)))
+
+    def unwritten(self, task_id: str, gate: str) -> list[str]:
+        """Asked only before an approval, so tasks approved under an earlier kit keep their state."""
+        spec = strip_comments(md_sections(self.task_text(task_id)).get("Spec", "")).strip()
+        return ["the spec is not written yet (skill: agk-spec)"] if gate == "spec" and spec in {"", SPEC_TEMPLATE} else []
+
+    def drafts(self) -> list[str]:
+        """Planned tasks whose spec the agent still has to write."""
+        return [t for t in self.active_tasks() if self.task_status(t) == "planned" and self.unwritten(t, "spec")
+                and self.approval(t, "spec", sha(self.task_subject(t, "spec"))) is None]
+
+    def pending(self) -> list[tuple[str, str]]:
+        """(target, gate) pairs that are complete and only wait for a human. 'stage' is the gate of a stage."""
+        found: list[tuple[str, str]] = []
+        stage, _ = self.current_stage()
+        sid = str(stage["id"])
+        if not stage.get("open_ended") and not self.stage_content_reasons(stage) and \
+                self.approval(sid, "stage", sha(self.stage_subject(stage))) is None:
+            found.append((sid, "stage"))
+        for t in self.active_tasks():
+            status = self.task_status(t)
+            if status not in TASK_ORDER or status == "done":
+                continue
+            for gate in TASK_GATES[:2] if status in {"planned", "implementing"} else TASK_GATES:
+                if self.approval(t, gate, sha(self.task_subject(t, gate))) is None:
+                    if not self.task_content_reasons(t, gate) and not self.unwritten(t, gate):
+                        found.append((t, gate))
+                    break          # later gates build on this one
+        return found
+
+    def active_tasks(self) -> list[str]:
+        return [p.name[:5] for p in sorted((self.root / "tasks").glob("T-*.md"))]
+
+    def allowed_files(self, task_id: str) -> tuple[str, ...]:
+        return bullet_list(md_sections(self.task_text(task_id)).get("Scope", ""), "Allowed files")
+
+    # -- guards
+    def guard_edit(self, rel: str) -> Gate:
+        if not self.is_product(rel):
+            return Gate(True, ())
+        if not self.design_done() and self.config[""]["mode"] == "existing":
+            return Gate(False, (NOT_ADOPTED,))
+        if not self.design_done():
+            cur, _ = self.current_stage()
+            return Gate(False, (f"product code cannot change before design is approved: the project is at "
+                                f"{cur['id']} ({cur['name']}). Run skill 'agk-drive' / 'ai-gate status'.",))
+        for t in self.active_tasks():
+            if self.task_status(t) == "implementing" and matches_any(rel, self.allowed_files(t)):
+                g = self.task_gate(t)
+                if g.ok:
+                    return Gate(True, ())
+                return Gate(False, (f"{t} matches {rel} but its gates fail: " + "; ".join(g.reasons),))
+        return Gate(False, (f"{rel} is not in the Allowed files of any task in 'implementing'. "
+                            "Create or plan a task (skills: agk-new-task, agk-plan), get spec+plan approved, then implement.",))
+
+
+# ----------------------------------------------------------------------------- shell commands
+
+
+def git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False).stdout
+
+
+def is_ancestor(root: Path, commit: str, of: str) -> bool:
+    return subprocess.run(["git", "-C", str(root), "merge-base", "--is-ancestor", commit, of],
+                          capture_output=True, check=False).returncode == 0
+
+
+def find_root() -> Path:
+    top = git(Path.cwd(), "rev-parse", "--show-toplevel").strip()
+    return Path(top) if top else Path.cwd()
+
+
+def append_ledger(p: Project, target: str, gate: str, digest: str, by: str, reason: str = "",
+                  commit: str = "", scope: str = "") -> None:
+    path = p.root / LEDGER
+    path.parent.mkdir(parents=True, exist_ok=True)
+    entry = {"target": target, "gate": gate, "sha256": digest, "by": by,
+             "at": datetime.now(timezone.utc).isoformat(timespec="seconds"), **({"reason": reason} if reason else {}),
+             **({"commit": commit} if commit else {}), **({"scope": scope} if scope else {})}
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def subject_for(p: Project, target: str, gate: str | None) -> tuple[str, str, list[str]]:
+    """(gate_name, digest, content_reasons) for a stage or a task gate."""
+    if target.startswith("S"):
+        stage = p.stage(target)
+        return "stage", sha(p.stage_subject(stage)), p.stage_content_reasons(stage)
+    if gate not in TASK_GATES:
+        raise SystemExit(f"ai-gate: task gate must be one of {TASK_GATES}")
+    return gate, sha(p.task_subject(target, gate)), p.unwritten(target, gate) + p.task_content_reasons(target, gate)
+
+
+def cmd_status(p: Project) -> int:
+    cur, gates = p.current_stage()
+    print(f"Profile: {p.profile() or '(not set)'}   Milestone: {p.milestone()}")
+    for s in p.stages:
+        g = gates[str(s["id"])]
+        mark = "BASE" if p.baseline and s["id"] in DESIGN else "PASS" if g.ok else ("OPEN" if s.get("open_ended") else "----")
+        if s is cur:
+            mark = ">>  "
+        print(f"  [{mark}] {s['id']} {s['name']}")
+    print(f"\nCurrent stage: {cur['id']} {cur['name']}: {cur.get('goal', '')}")
+    for r in gates[str(cur["id"])].reasons:
+        print(f"  - {r}")
+    if p.config[""]["mode"] == "existing" and not p.adopted:
+        print(f"\nBaseline: {NOT_ADOPTED}")
+    for label in ("decisions", "plan"):
+        if p.adopted and (names := strs(p.config["documents"], label)):
+            print(f"\n{label.capitalize()} documents: {', '.join(names)}")
+    for warning in p.oversized():
+        print(f"\nWARNING: {warning}. Move closed history to docs/archive/ and keep only the current state.")
+    print(f"\n{waiting(p)}")
+    tasks = p.active_tasks()
+    if tasks:
+        print("\nTasks:")
+        for t in tasks:
+            g = p.task_gate(t)
+            print(f"  {t} [{p.task_status(t)}] {'OK' if g.ok else 'BLOCKED: ' + '; '.join(g.reasons)}")
+    return 0
+
+
+# ----------------------------------------------------------------------------- commit rules (pre-commit and CI)
+
+
+def names(root: Path, *args: str) -> list[str]:
+    """Changed paths. -z: names with non-ASCII characters arrive unquoted. --no-renames: a move also touches its source."""
+    return [s for s in git_checked(root, *args, "-z", "--name-only", "--no-renames").split("\0") if s]
+
+
+def git_checked(root: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)}: {r.stderr.strip() or 'failed'}")
+    return r.stdout
+
+
+def path_problems(p: Project, changed: list[str]) -> list[str]:
+    problems: list[str] = []
+    for rel in changed:
+        if rel.startswith("tasks/T-"):
+            problems += [f"{rel}: {r}" for r in p.task_gate(Path(rel).name[:5]).reasons]
+        elif p.is_product(rel):
+            ok = any(p.task_status(t) in {"publishing", "done"} and matches_any(rel, p.allowed_files(t)) and p.task_gate(t).ok
+                     for t in p.active_tasks())
+            if not ok:
+                problems.append(f"{rel}: product change without a reviewed+approved task in 'publishing' that allows it")
+    return problems
+
+
+def ci_range(root: Path, given: str | None) -> tuple[str | None, str]:
+    """(base, head). GitLab's merge-request or push range when no range is given; no base = the head commit only."""
+    if given:
+        base, dots, head = given.partition("..")
+        if not dots or not base or head.startswith("."):
+            raise RuntimeError("--range must be BASE..HEAD")
+        head = head or "HEAD"
+    else:
+        head = os.environ.get("CI_COMMIT_SHA") or "HEAD"
+        candidates = (os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", ""), os.environ.get("CI_COMMIT_BEFORE_SHA", ""))
+        base = next((c for c in candidates if c.strip("0")), "")
+
+    def resolve(name: str) -> str:
+        return git_checked(root, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{name}^{{commit}}").strip()
+
+    return (resolve(base) if base else None), resolve(head)
+
+
+def ledger_kept(root: Path, sha_: str, parents: list[str]) -> bool:
+    now = git(root, "show", f"{sha_}:{LEDGER}")
+    if len(parents) > 1:      # a merge interleaves two branches: every entry of each must survive
+        return all(set(git(root, "show", f"{q}:{LEDGER}").splitlines()) <= set(now.splitlines()) for q in parents)
+    return all(now.startswith(git(root, "show", f"{q}:{LEDGER}")) for q in parents)
+
+
+def cmd_ci(p: Project, given: str | None) -> int:
+    """Judge every commit of a range against the approvals at its head, so --no-verify does not get past CI."""
+    root = p.root
+    if git_checked(root, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise RuntimeError("shallow clone: fetch the full history (GitLab: GIT_DEPTH: 0, GitHub: fetch-depth: 0)")
+    base, head = ci_range(root, given)
+    if git_checked(root, "rev-parse", "HEAD").strip() != head:
+        raise RuntimeError(f"check out {head[:12]} first: approvals are read from the working tree")
+    if git_checked(root, "status", "--porcelain", "--", "docs", "tasks", "adr", CONFIG).strip():
+        raise RuntimeError("docs, tasks, adr or agai.toml differ from the commit; CI judges committed approvals only")
+    commits = git_checked(root, "rev-list", "--reverse", f"{base}..{head}").split() if base else [head]
+    adoption = next((e.get("commit", "") for e in p.ledger() if e["target"] == "BASELINE"), "")
+    problems: list[str] = []
+    checked = 0
+    for c in commits:
+        if adoption and is_ancestor(root, c, adoption):
+            continue
+        checked += 1
+        parents = git_checked(root, "show", "-s", "--format=%P", c).split()
+        # -c lists only what a merge changed against all of its parents; the merged commits are judged on their own
+        changed = names(root, "diff-tree", "--root", "--no-commit-id", "-r", "-c", c)
+        found = path_problems(p, changed)
+        if not ledger_kept(root, c, parents):
+            found.append(f"{LEDGER} is append-only; existing approvals must not change")
+        problems += [f"{c[:12]} {x}" for x in found]
+    scope = f"{checked} commit(s) checked, {len(commits) - checked} before adoption"
+    if problems:
+        print(f"ai-gate ci: FAIL ({scope})\n" + "\n".join(f"  - {x}" for x in dict.fromkeys(problems)), file=sys.stderr)
+        return 1
+    print(f"ai-gate ci: PASS ({scope}{'' if base else '; no base commit known, only the head was checked'})")
+    return 0
+
+
+HELP: Final = """What you can type (in Claude Code):
+
+  /agk-drive                start or continue the work; the agent asks you what it needs
+  /agk-help                 this help, where the project is, and what waits for you
+  /agk-approve              approve the one thing that waits for you
+  /agk-approve T-003 plan   approve one of several things: name it as it is listed under "Waiting for you"
+  /agk-waive S3 <reason>    let one check through as a recorded exception; also: T-003 spec <reason>
+  /agk-adopt <reason>       once per project that already has code: accept it as the starting point
+
+What the names mean:
+
+  S0 ... S7   a stage of the whole project: S0 intake, S1 requirements, S2 architecture, S3 quality,
+              S4 plan, S5 build, S6 release, S7 operate. S0-S4 are skipped in a project that already had code.
+  T-001 ...   one task, a single piece of work inside stage S5. A task needs three approvals, in this order:
+              spec (what will be done), plan (how), review (the finished result, before the commit).
+
+Only you can approve, waive and adopt. The kit's other skills are used by the agent and are not in the menu."""
+
+TERMINAL_HELP: Final = """In a terminal, in the project folder (G = .agai-kit/bin/ai-gate):
+
+  G status                  where the project is and what blocks it
+  G approve                 approve what waits for you; also: G approve S1, G approve T-003
+  G check S2 | T-003        why a stage or task does not pass
+  G waive S3 --reason "…"   a recorded exception
+  G adopt --reason "…"      accept agai.toml for a project that already has code
+  G ci --range A..B         check commits in a pipeline
+
+Your name comes from git config user.name; use --by "<name>" for another one."""
+
+
+def installed_as_new(p: Project) -> bool:
+    """mode is "new", but the project already has working code and no human has decided any design stage."""
+    if p.config[""]["mode"] != "new" or any(e["target"] in DESIGN for e in p.ledger()):
+        return False
+    return has_working_code([s for s in git(p.root, "ls-files", "-z").split("\0") if s])
+
+
+def waiting(p: Project) -> str:
+    items = [f"  /agk-approve {t}{'' if g == 'stage' else ' ' + g}" for t, g in p.pending()]
+    if installed_as_new(p):
+        items.insert(0, "  /agk-adopt <reason>     this project already has code: skip S0-S4 and gate new work only\n"
+                        "  or /agk-drive           if it is a new project that must walk S0-S4")
+    if p.config[""]["mode"] == "existing" and not p.adopted:
+        items.insert(0, "  /agk-adopt <reason>")
+    drafts = p.drafts()
+    later = f"\n\nNot ready for you yet, the agent writes the spec first: {', '.join(drafts)}" if drafts else ""
+    return ("Waiting for you:\n" + "\n".join(items) if items else
+            "Nothing waits for your approval. Continue with /agk-drive.") + later
+
+
+def approver(p: Project, given: str | None) -> str:
+    name = given or git(p.root, "config", "user.name").strip()
+    if not name:
+        raise SystemExit('ai-gate: who approves? Set git config user.name, or add --by "<name>"')
+    return name
+
+
+def pick(p: Project, target: str | None, gate: str | None) -> tuple[str, str | None]:
+    """Fill in what the human left out, only when there is exactly one answer."""
+    if target is not None and (target.startswith("S") or gate):
+        return target, gate
+    options = [x for x in p.pending() if target in {None, x[0]}]
+    if len(options) == 1:
+        return options[0][0], None if options[0][1] == "stage" else options[0][1]
+    if target is not None:
+        reasons = p.task_gate(target).reasons
+        raise SystemExit(f"Nothing in {target} is ready for approval." + "".join(f"\n  - {r}" for r in reasons))
+    raise SystemExit(("Several things wait; name one. " if options else "") + waiting(p))
+
+
+def prompt_args(command: str, text: str) -> list[str]:
+    """Turn what a human typed after /agk-approve, /agk-waive or /agk-adopt into ai-gate arguments."""
+    words = text.split()
+    if command == "adopt":
+        if not words:
+            raise SystemExit("Say why, for example: /agk-adopt live project, gates for new work only")
+        return ["adopt", f"--reason={text.strip()}"]
+    target = [words.pop(0).upper()] if words else []
+    if target and not re.fullmatch(r"S\d|T-\d{3}", target[0]):
+        raise SystemExit(f"'{target[0]}' is not a stage (S1) or a task (T-003).")
+    if target and target[0].startswith("T") and words and words[0].lower() in TASK_GATES:
+        target.append(words.pop(0).lower())
+    if command == "approve":
+        if words:
+            raise SystemExit(f"Not understood: '{' '.join(words)}'. "
+                             "Type /agk-approve, /agk-approve S1 or /agk-approve T-003 spec.")
+        return ["approve", *target]
+    if not target or not words or (target[0].startswith("T") and len(target) == 1):
+        raise SystemExit("Say what and why, for example: /agk-waive S3 internal tool, or /agk-waive T-003 plan one-line fix")
+    return ["waive", *target, f"--reason={' '.join(words)}"]
+
+
+def cmd_hook_prompt(payload: str) -> int:
+    """UserPromptExpansion fires only for a command a human typed, so the decision is made here and not by the model.
+
+    Success goes to the model as context, and it carries on. Failure is shown to the human and stops the command.
+    """
+    data = json.loads(payload or "{}")
+    typed = str(data.get("command_name", ""))
+    command = typed.removeprefix("agk-")
+    if data.get("hook_event_name") != "UserPromptExpansion" or typed not in HUMAN_COMMANDS:
+        return 0
+    calls = [["help"], ["status"]] if command == "help" else []
+    try:
+        calls = calls or [prompt_args(command, data.get("command_args", ""))]
+        runs = [subprocess.run([sys.executable, __file__, *c], capture_output=True, text=True, check=False) for c in calls]
+        failed = any(r.returncode for r in runs)
+        text = "\n".join((r.stdout + r.stderr).strip() for r in runs)
+    except SystemExit as exc:
+        failed, text = True, str(exc)
+    if failed:
+        print(json.dumps({"decision": "block", "reason": text}))
+    else:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptExpansion",
+                                                 "additionalContext": f"ai-gate result:\n{text}"}}))
+    return 0
+
+
+def hook_path(root: Path, payload: str) -> str | None:
+    """The project-relative file a Claude Code edit targets; None when it is outside the project."""
+    tool_input = json.loads(payload or "{}").get("tool_input", {})
+    raw = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        return path.as_posix()
+    path = path.resolve()
+    return path.relative_to(root).as_posix() if path.is_relative_to(root) else None
+
+
+def cmd_adopt(p: Project, by: str, reason: str) -> int:
+    head = git(p.root, "rev-parse", "--verify", "--quiet", "HEAD").strip()
+    text = p.read(CONFIG)
+    if text is None:
+        print(f"{CONFIG} does not exist (run: agai-kit update)", file=sys.stderr)
+        return 1
+    if not head:
+        print("commit the existing code first: the baseline is a commit", file=sys.stderr)
+        return 1
+    if installed_as_new(p):
+        (p.root / CONFIG).write_text(as_existing(text, lambda name: (p.root / name).is_file()), encoding="utf-8")
+        p = Project(p.root)
+        print(f'{CONFIG}: mode set to "existing", because this project already has code and no approved stage. '
+              'If it is a new project, set mode = "new" again.')
+    tracked = [s for s in git(p.root, "ls-files", "-z").split("\0") if s]
+    freed = [f for f in tracked if is_product_path(f) and not is_product_path(f, p.process_paths())]
+    append_ledger(p, "BASELINE", "adopt", sha(p.baseline_subject()), by, reason, head)
+    print(f"ADOPTED by {by}: mode {p.config['']['mode']}, baseline commit {head[:12]}\n"
+          f"  {len(freed)} tracked file(s) may change without a task: {', '.join(p.process_paths()) or 'none'}")
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) == 1 or sys.argv[1] in {"help", "-h", "--help"}:
+        print(f"{HELP}\n\n{TERMINAL_HELP}")
+        return 0
+    if sys.argv[1] == "hook-prompt":
+        return cmd_hook_prompt(sys.stdin.read())
+    ap = argparse.ArgumentParser(prog="ai-gate", description="Lifecycle and task gates. Run without arguments for help.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    for name in ("questions", "start"):
+        sp = sub.add_parser(name)
+        sp.add_argument("stage")
+    sp = sub.add_parser("check")
+    sp.add_argument("target")
+    for name in ("request-approval", "approve", "waive"):
+        sp = sub.add_parser(name)
+        sp.add_argument("target", nargs="?" if name == "approve" else None)
+        sp.add_argument("gate", nargs="?")
+        if name != "request-approval":
+            sp.add_argument("--by")
+        if name == "waive":
+            sp.add_argument("--reason", required=True)
+    sp = sub.add_parser("guard-edit")
+    sp.add_argument("path")
+    sub.add_parser("hook-claude")
+    sub.add_parser("pre-commit")
+    sp = sub.add_parser("adopt")
+    sp.add_argument("--by")
+    sp.add_argument("--reason", required=True)
+    sp = sub.add_parser("ci")
+    sp.add_argument("--range")
+    args = ap.parse_args()
+
+    root = find_root()
+    try:
+        p = Project(root)
+    except ConfigError as exc:
+        if args.cmd == "hook-claude":     # exit 2 blocks; any other code would let the edit through
+            rel = hook_path(root, sys.stdin.read())
+            if rel is None or not is_product_path(rel):
+                return 0                  # agai.toml itself must stay fixable
+        print(f"ai-gate: {exc}", file=sys.stderr)
+        return 2
+
+    if args.cmd == "adopt":
+        return cmd_adopt(p, approver(p, args.by), args.reason)
+
+    if args.cmd == "ci":
+        try:
+            return cmd_ci(p, args.range)
+        except RuntimeError as exc:
+            print(f"ai-gate ci: cannot check: {exc}", file=sys.stderr)
+            return 2
+
+    if args.cmd == "status":
+        return cmd_status(p)
+
+    if args.cmd == "questions":
+        s = p.stage(args.stage)
+        print(f"{s['id']} {s['name']}: {s.get('goal', '')}\nArtifact: {p.artifact(s) or '-'}   Delegate: {s.get('delegate', '-')}")
+        for i, q in enumerate(strs(s, "questions"), 1):
+            print(f"  Q{i}. {q}")
+        return 0
+
+    if args.cmd == "start":
+        s = p.stage(args.stage)
+        art, tpl = p.artifact(s), s.get("template")
+        if not art or not tpl:
+            print(f"{s['id']} has no document")
+            return 0
+        dest = root / art
+        if dest.exists():
+            print(f"exists: {art}")
+            return 0
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        text = (root / "templates" / "project" / str(tpl)).read_text(encoding="utf-8")
+        dest.write_text(text.replace("{milestone}", p.milestone()), encoding="utf-8")
+        print(f"created: {art}")
+        return 0
+
+    if args.cmd == "check":
+        g = p.stage_gate(p.stage(args.target)) if args.target.startswith("S") else p.task_gate(args.target)
+        print("PASS" if g.ok else "FAIL\n" + "\n".join(f"  - {r}" for r in g.reasons))
+        return 0 if g.ok else 1
+
+    if args.cmd in {"request-approval", "approve", "waive"}:
+        if args.cmd == "approve":
+            args.target, args.gate = pick(p, args.target, args.gate)
+        if args.cmd != "request-approval":
+            args.by = approver(p, args.by)
+        gate, digest, reasons = subject_for(p, args.target, args.gate)
+        label = f"{args.target}{' ' + gate if gate != 'stage' else ''}"
+        if args.cmd == "waive":
+            append_ledger(p, args.target, "waive", digest, args.by, args.reason, scope=gate)
+            print(f"WAIVED {label} by {args.by}: {args.reason}")
+            return 0
+        if reasons:
+            print(f"NOT READY for approval: {label}\n" + "\n".join(f"  - {r}" for r in reasons))
+            return 1
+        if args.cmd == "approve":
+            append_ledger(p, args.target, gate, digest, args.by)
+            print(f"APPROVED {label} by {args.by} (sha256 {digest[:12]})")
+            return 0
+        if os.environ.get("AI_GATE_PROXY") == "bench" and (root / ".agai-kit" / "bench-proxy").exists():
+            append_ledger(p, args.target, gate, digest, "bench-proxy")
+            print(f"APPROVED {label} by bench-proxy (benchmark mode)")
+            return 0
+        print(f"READY for human approval: {label}\nSTOP and ask the human to review it and type:\n"
+              f"  /agk-approve {label}\n(outside Claude Code: .agai-kit/bin/ai-gate approve {label})")
+        return 3
+
+    if args.cmd == "guard-edit":
+        g = p.guard_edit(args.path)
+        print("ALLOW" if g.ok else "DENY: " + " ".join(g.reasons))
+        return 0 if g.ok else 1
+
+    if args.cmd == "hook-claude":
+        rel = hook_path(root, sys.stdin.read())
+        if rel is None:
+            return 0
+        g = p.guard_edit(rel)
+        if g.ok:
+            return 0
+        print("ai-gate blocked this edit: " + " ".join(g.reasons), file=sys.stderr)
+        return 2
+
+    if args.cmd == "pre-commit":
+        staged = names(root, "diff", "--cached")
+        problems = path_problems(p, staged)
+        head_ledger = git(root, "show", f"HEAD:{LEDGER}")
+        if LEDGER in staged and not (p.read(LEDGER) or "").startswith(head_ledger):
+            problems.append(f"{LEDGER} is append-only; existing approvals must not change")
+        if problems:
+            print("ai-gate pre-commit: commit blocked\n" + "\n".join(f"  - {x}" for x in problems), file=sys.stderr)
+            return 1
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

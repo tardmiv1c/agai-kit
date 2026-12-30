@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""ai-next: run the next phase of a task with the model its handoff asks for.
+
+Reads the NEXT block from tasks/T-NNN-*.md (## Handoff), maps the role to a model and effort
+through .agai-kit/models.toml, and runs the chosen CLI headless. Product-specific CLI flags are
+in build_command(); verify them against the current docs (P-47).
+
+    ai-next T-001 --tool codex            # one phase
+    ai-next T-001 --tool codex --loop 4   # repeat until a human gate, no progress, or 4 phases
+    ai-next T-001 --tool gemini --dry-run # print the command only
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+EFFORTS: Final = ("low", "medium", "high", "xhigh", "max")
+ROLES: Final = frozenset({"sol", "terra", "luna", "reviewer"})
+GATES: Final = frozenset({"human", "none", ""})
+
+
+@dataclass(frozen=True, slots=True)
+class Handoff:
+    model: str
+    phase: str
+    effort: str
+    prompt: str
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    model: str
+    effort: str
+
+
+# ----------------------------------------------------------------- pure core
+
+
+def parse_handoff(task_text: str) -> Handoff:
+    section = task_text.split("## Handoff", 1)[-1]
+
+    def field(name: str) -> str:
+        m = re.search(rf"^NEXT {name}:[ \t]*(.*)$", section, re.MULTILINE)
+        return m.group(1).strip().strip("<>").lower() if m else ""
+
+    pm = re.search(r"^NEXT PROMPT:[ \t]*\n?(.*)", section, re.MULTILINE | re.DOTALL)
+    prompt = pm.group(1).strip() if pm else ""
+    return Handoff(field("MODEL"), field("PHASE"), field("EFFORT"), prompt)
+
+
+def resolve(handoff: Handoff, tool: str, models: dict[str, dict[str, dict[str, str]]]) -> Target | str:
+    """Return the target model/effort, or an error message."""
+    if handoff.model in GATES:
+        return f"NEXT MODEL is '{handoff.model or 'empty'}': human gate or task done. Nothing to run."
+    if handoff.model not in ROLES:
+        return f"unknown role '{handoff.model}' (expected one of {sorted(ROLES)})"
+    if not handoff.prompt:
+        return "NEXT PROMPT is empty"
+    if len(handoff.prompt.splitlines()) > 10:
+        return "NEXT PROMPT exceeds 10 lines (AGENTS.md §10)"
+    role = models.get(tool, {}).get(handoff.model)
+    if role is None:
+        return f"models.toml has no [{tool}].{handoff.model}"
+    if role["model"].startswith("VERIFY"):
+        return f"models.toml [{tool}].{handoff.model} is not verified yet ('{role['model']}')"
+    effort = handoff.effort if handoff.effort in EFFORTS else role["effort"]
+    cap = models.get("policy", {}).get("max_effort", {}).get(handoff.model)
+    if isinstance(cap, str) and cap in EFFORTS and EFFORTS.index(effort) > EFFORTS.index(cap):
+        return f"effort '{effort}' exceeds the policy maximum '{cap}' for {handoff.model}"
+    return Target(role["model"], effort)
+
+
+def build_command(tool: str, target: Target, prompt: str) -> tuple[str, ...]:
+    """Product example: verify the flags against the current CLI docs."""
+    match tool:
+        case "codex":
+            return ("codex", "exec", "-m", target.model, "-c", f'model_reasoning_effort="{target.effort}"',
+                    "-s", "workspace-write", prompt)
+        case "claude":
+            return ("claude", "-p", "--model", target.model, prompt)
+        case "gemini":
+            return ("gemini", "-m", target.model, "-p", prompt)
+        case _:
+            raise ValueError(f"unsupported tool {tool}")
+
+
+# ----------------------------------------------------------------- shell
+
+
+def find_task(root: Path, task: str) -> Path:
+    direct = Path(task)
+    if direct.is_file():
+        return direct
+    matches = sorted((root / "tasks").glob(f"{task}*.md"))
+    if len(matches) != 1:
+        sys.exit(f"ai-next: expected exactly one task matching '{task}' in tasks/, found {len(matches)}")
+    return matches[0]
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="ai-next", description=__doc__.split("\n\n")[0])
+    ap.add_argument("task")
+    ap.add_argument("--tool", choices=("codex", "claude", "gemini"), required=True)
+    ap.add_argument("--loop", type=int, default=1, help="max phases to run (default 1)")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    root = Path.cwd()
+    models = tomllib.loads((root / ".agai-kit" / "models.toml").read_text(encoding="utf-8"))
+    path = find_task(root, args.task)
+    previous: Handoff | None = None
+    for i in range(1, args.loop + 1):
+        handoff = parse_handoff(path.read_text(encoding="utf-8"))
+        if handoff == previous:
+            print("ai-next: handoff did not change after the last phase (no progress). Stopping.", file=sys.stderr)
+            return 2
+        target = resolve(handoff, args.tool, models)
+        if isinstance(target, str):
+            print(f"ai-next: {target}", file=sys.stderr)
+            return 0 if handoff.model in GATES else 1
+        cmd = build_command(args.tool, target, handoff.prompt)
+        print(f"ai-next [{i}/{args.loop}] {handoff.model} -> {target.model} (effort {target.effort}), phase {handoff.phase}")
+        print("  $ " + shlex.join(cmd))
+        if args.dry_run:
+            return 0
+        if subprocess.run(cmd, cwd=root, check=False).returncode != 0:
+            print("ai-next: the agent exited with an error. Check the task file before continuing.", file=sys.stderr)
+            return 1
+        previous = handoff
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

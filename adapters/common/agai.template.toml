@@ -1,0 +1,27 @@
+# agai.toml: project settings for agai-kit. Owned by the project; `agai-kit update` never overwrites it.
+# mode, [documents] and [paths] change what the gates cover. They take effect only after a human types
+#   /agk-adopt <reason>          (in a terminal: .agai-kit/bin/ai-gate adopt --reason "<why>")
+# and stop counting when they are edited afterwards.
+
+# "new": the project walks S0-S4 before any code. "existing": the code already there is the baseline, S0-S4 are
+# not required, and the gates apply to new tasks only.
+mode = "{{MODE}}"
+
+[documents]              # documents this project already uses in place of adr/ and docs/04-plan.md
+decisions = {{DECISIONS}}
+plan = {{PLAN}}
+
+[paths]                  # more process files that may change without a task ("acceptance/" covers the folder)
+process = {{PROCESS}}
+
+[git]                    # what an agent may do: "allow", "ask" or "deny". Run `agai-kit update` after a change
+commit = "ask"
+push = "deny"
+
+[evidence]               # how far a result was proven, weakest first; a release needs PASS for release_requires
+levels = ["source", "package", "installed", "field"]
+release_requires = ["source"]
+
+[limits]                 # `ai-gate status` warns when a state document outgrows an agent's context
+state_files = ["PROJECT.md", "docs/*.md"]
+max_kb = 128

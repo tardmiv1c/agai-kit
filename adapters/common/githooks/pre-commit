@@ -1,0 +1,10 @@
+#!/bin/sh
+# agai-kit: lifecycle and task gates (ai-gate). Blocks product commits without a reviewed, human-approved task.
+# Applies to every tool and every person. Bypassing it (--no-verify) is a human decision, never an agent's.
+# The project's own checks go in .githooks/pre-commit.local, which this hook runs afterwards.
+root=$(git rev-parse --show-toplevel) || exit 1
+python3 "$root/.agai-kit/bin/ai-gate" pre-commit || exit 1
+if [ -x "$root/.githooks/pre-commit.local" ]; then
+    exec "$root/.githooks/pre-commit.local" "$@"
+fi
+exit 0

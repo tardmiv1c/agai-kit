@@ -1,0 +1,13 @@
+# Graphify is a source-navigation tool; never index generated or runtime state, or secrets.
+/graphify-out/
+/.git/
+/.venv*/
+/node_modules/
+/build/
+/dist/
+/.env
+/.env.*
+/.agai-kit/
+/.claude/
+/.agents/
+/templates/

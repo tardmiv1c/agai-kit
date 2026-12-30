@@ -1,0 +1,20 @@
+# 2x2 design: process (bare | kit) x style (baseline | fcis). Same model, tasks and budget per cell.
+[A0]
+process = "bare"
+style = "baseline"
+note = "reference point"
+
+[A1]
+process = "bare"
+style = "fcis"
+note = "style effect"
+
+[A2]
+process = "kit"
+style = "baseline"
+note = "process effect"
+
+[A3]
+process = "kit"
+style = "fcis"
+note = "full approach"

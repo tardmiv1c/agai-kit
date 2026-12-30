@@ -1,0 +1,15 @@
+# Headless agent commands. Product example: verify the flags against the current CLI docs (P-47).
+# Placeholders: {model} {prompt}. The command runs with cwd = the run's workdir.
+[claude]
+cmd = ["claude", "-p", "--model", "{model}", "--output-format", "json", "--permission-mode", "acceptEdits",
+       "--allowedTools", "Bash(python3:*) Bash(uv run:*) Bash(pytest:*) Bash(git status:*) Bash(git diff:*) Bash(git log:*) Bash(ls:*) Bash(graphify query:*)",
+       "{prompt}"]
+usage = "claude-json"
+
+[codex]
+cmd = ["codex", "exec", "-m", "{model}", "-s", "workspace-write", "--json", "{prompt}"]
+usage = "none"   # TODO: parse token usage from the JSONL events
+
+[reference]
+cmd = []          # built in: copies suite/taskflow/reference into the workdir (pipeline self-test, no LLM)
+usage = "none"

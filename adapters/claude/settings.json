@@ -1,0 +1,90 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)",
+      "Read(./.env.*)",
+      "Read(./**/.env)",
+      "Read(./**/.env.*)",
+      "Bash(git push:*)",
+      "Bash(git reset --hard:*)",
+      "Bash(git add .:*)",
+      "Bash(git add -A:*)",
+      "Bash(rm -rf:*)",
+      "Bash(curl * | sh*)",
+      "Bash(curl * | bash*)",
+      "Bash(*ai-gate approve*)",
+      "Bash(*ai-gate waive*)",
+      "Bash(*ai-gate adopt*)",
+      "Bash(*ai-gate hook-prompt*)",
+      "Bash(*claude*/agk-approve*)",
+      "Bash(*claude*/agk-waive*)",
+      "Bash(*claude*/agk-adopt*)",
+      "Bash(*approvals.jsonl*)",
+      "Edit(./docs/approvals.jsonl)",
+      "Bash(*AI_GATE_PROXY*)",
+      "Bash(git commit --no-verify:*)",
+      "Bash(git commit -n:*)",
+      "Bash(*core.hooksPath*)"
+    ],
+    "ask": [
+      "Edit(./AGENTS.md)",
+      "Edit(./PROJECT.md)",
+      "Edit(./agai.toml)",
+      "Edit(./CLAUDE.md)",
+      "Edit(./.claude/**)",
+      "Edit(./.agai-kit/**)",
+      "Edit(./templates/**)",
+      "Edit(./adr/**)",
+      "Bash(git commit:*)",
+      "Bash(git restore:*)",
+      "Bash(git checkout:*)",
+      "Bash(git clean:*)",
+      "Bash(graphify update:*)",
+      "Bash(graphify label:*)",
+      "Bash(pip install:*)",
+      "Bash(uv add:*)",
+      "Bash(npm install:*)"
+    ],
+    "allow": [
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git show:*)",
+      "Bash(graphify query:*)",
+      "Bash(graphify explain:*)",
+      "Bash(graphify path:*)",
+      "Bash(graphify affected:*)",
+      "Bash(graphify god-nodes:*)",
+      "Bash(python3 .agai-kit/styles/fcis/languages/python/fcis_lint.py:*)",
+      "Bash(.agai-kit/bin/ai-gate status:*)",
+      "Bash(.agai-kit/bin/ai-gate check:*)",
+      "Bash(.agai-kit/bin/ai-gate questions:*)",
+      "Bash(.agai-kit/bin/ai-gate start:*)",
+      "Bash(.agai-kit/bin/ai-gate request-approval:*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.agai-kit/bin/ai-gate\" hook-claude"
+          }
+        ]
+      }
+    ],
+    "UserPromptExpansion": [
+      {
+        "matcher": "agk-approve|agk-waive|agk-adopt|agk-help",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"$CLAUDE_PROJECT_DIR/.agai-kit/bin/ai-gate\" hook-prompt"
+          }
+        ]
+      }
+    ]
+  }
+}

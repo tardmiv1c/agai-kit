@@ -1,0 +1,144 @@
+# Project lifecycle: the checklist the main agent (sol) walks through, stage by stage.
+# Deterministic checks are done by `.agai-kit/bin/ai-gate`. A stage passes only when:
+#   all of its checks pass  AND  a human ran `ai-gate approve <stage>` on the current content (hash-pinned).
+# Editing an approved artifact invalidates its approval, and every later stage is blocked until it is re-approved.
+
+profiles = ["lite", "standard", "critical"]   # chosen in S0; controls which sections are required
+
+[[stage]]
+id = "S0"
+name = "Intake"
+goal = "Understand what is being built, for whom, why, and how critical it is."
+artifact = "docs/00-intake.md"
+template = "00-intake.md"
+owner = "sol"
+delegate = "none"
+review = false
+sections = ["Problem", "Users and stakeholders", "Goals and success metrics", "Scope", "Constraints", "Existing systems", "Profile", "Open questions"]
+questions = [
+  "What problem does the system solve, and what happens today without it?",
+  "Who are the users and stakeholders? Who decides, who pays, who operates it?",
+  "What does success look like, as measurable goals or metrics?",
+  "What is in scope for the first release, and what is explicitly out of scope?",
+  "Constraints: deadline, budget, team, required technologies, hosting, licensing, regulations?",
+  "Is this greenfield or an existing system? Which systems must it integrate with or replace?",
+  "How critical is it? (lite = internal or prototype, standard = production, critical = money, safety, personal data or regulated)",
+]
+
+[[stage]]
+id = "S1"
+name = "Requirements"
+goal = "Testable functional and non-functional requirements with IDs."
+artifact = "docs/01-requirements.md"
+template = "01-requirements.md"
+owner = "sol"
+delegate = "terra drafts from the answers; reviewer reviews"
+review = true
+sections = ["Actors", "Use cases", "Functional requirements", "Non-functional requirements", "Data and retention", "Out of scope", "Glossary", "Open questions"]
+id_patterns = ["FR-\\d+", "NFR-\\d+"]
+questions = [
+  "Walk through the main scenarios step by step: who does what, and what does the system respond?",
+  "What are the business rules, validations, states and transitions?",
+  "Which data is stored, for how long, and who may see or change it (roles and permissions)?",
+  "Performance and load: users, requests per second, data volume, latency targets?",
+  "Availability and recovery: allowed downtime, RPO/RTO, backups?",
+  "Security and privacy: authentication, authorization, personal data, audit, compliance?",
+  "Operations: environments, deployment frequency, monitoring, who is on call?",
+  "Interfaces: UI, API, integrations, file formats, protocols?",
+]
+
+[[stage]]
+id = "S2"
+name = "Architecture"
+goal = "A design that satisfies every requirement, with each significant decision recorded as an ADR."
+artifact = "docs/02-architecture.md"
+template = "02-architecture.md"
+owner = "sol"
+delegate = "terra drafts options; reviewer checks the FR/NFR traceability"
+review = true
+sections = ["Context", "Building blocks", "Data model", "Interfaces and integrations", "Technology choices", "Deployment", "Cross-cutting concerns", "Requirements traceability", "Open questions"]
+trace_from = "S1"          # every FR-/NFR- ID of S1 must appear in this artifact (or S3 for NFRs)
+include_adrs = true        # adr/*.md is part of this stage's approved content
+questions = [
+  "Which existing platforms, languages or frameworks are mandatory, preferred or forbidden?",
+  "Monolith, modular monolith or services? Why? (record as an ADR)",
+  "Where does each kind of data live (DB type, cache, broker, files)? (ADR)",
+  "Which external systems are integrated, and how (sync/async, protocol, failure behavior)?",
+  "How is it deployed and configured (containers, VMs, cloud, on-prem; secrets handling)?",
+  "Which component is the pure core (code style FCIS) and which are adapters?",
+]
+
+[[stage]]
+id = "S3"
+name = "Quality, security and operations"
+goal = "How correctness, security and operability will be proven and kept."
+artifact = "docs/03-quality.md"
+template = "03-quality.md"
+owner = "sol"
+delegate = "terra drafts; reviewer checks it against the NFRs"
+review = true
+sections = ["Test strategy", "Definition of done", "Code style and tooling", "Security", "Observability", "Risks"]
+sections_critical = ["Threat model", "Incident and rollback"]
+questions = [
+  "Which test levels are needed (unit, integration, end-to-end, load), and what must CI run on every change?",
+  "What is the Definition of Done for a task (tests, review, docs, migrations)?",
+  "Which language profile, linters and type checkers are mandatory?",
+  "What are the main threats or abuse cases, and how is each one mitigated?",
+  "Which logs, metrics and alerts prove the system is healthy?",
+  "What are the top risks (technical, delivery, people), and who owns each?",
+]
+
+[[stage]]
+id = "S4"
+name = "Plan"
+goal = "Milestones and a backlog where every requirement is planned or explicitly deferred, with task files for the current milestone."
+artifact = "docs/04-plan.md"
+template = "04-plan.md"
+owner = "sol"
+delegate = "sol decomposes; reviewer checks the coverage"
+review = true
+sections = ["Milestones", "Backlog", "Current milestone", "Dependencies and order", "Open questions"]
+trace_from = "S1"          # every FR- ID must be in the backlog (planned or 'deferred')
+tasks_for_current_milestone = true
+questions = [
+  "What is the smallest useful first milestone (a vertical slice)?",
+  "Which requirements are deferred, and why?",
+  "Are there hard dates, external dependencies or ordering constraints?",
+]
+
+[[stage]]
+id = "S5"
+name = "Build"
+goal = "Every task of the current milestone goes planned → implementing → reviewing → publishing → done through the task gates."
+owner = "sol"
+delegate = "terra/luna implement; luna/reviewer check; reviewer reviews (always for Risk: high and in the critical profile)"
+review = false
+milestone_tasks_done = true
+questions = []
+
+[[stage]]
+id = "S6"
+name = "Release"
+goal = "A release checklist for the milestone, and a human RELEASE decision."
+artifact = "docs/releases/{milestone}.md"
+template = "06-release.md"
+owner = "sol"
+delegate = "luna fills in the evidence; reviewer checks the security and rollback honesty"
+review = true
+build_evidence = true      # checks Build (commit + artifact sha256) and Evidence levels against agai.toml
+sections = ["Scope", "Build", "Evidence levels", "Not proven", "Gates", "Environment", "Observability", "Rollback", "Known risks", "Release notes", "Decision"]
+questions = [
+  "Which environment is the target, and who performs the deployment?",
+  "How do we know it is healthy after deployment, and what triggers a rollback?",
+]
+
+[[stage]]
+id = "S7"
+name = "Operate and learn"
+goal = "Feedback, incidents and new requirements are recorded and routed back to S1/S4. They are never patched directly."
+owner = "sol"
+review = false
+open_ended = true
+questions = [
+  "Any feedback, incidents or new requirements since the release? (each one becomes a feedback record and goes back to S1 or S4)",
+]

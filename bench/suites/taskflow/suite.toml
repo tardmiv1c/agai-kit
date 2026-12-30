@@ -1,0 +1,6 @@
+# Sample suite. TaskFlow is the book's LEARNING project (onboarding from zero level); it is used here only
+# because its contract is small and style-neutral. Build a suite from your real domain before deciding on adoption
+# (see bench/README.md "Choosing a suite").
+name = "taskflow"
+language = "python"
+core = "src/taskflow/domain"

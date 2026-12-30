@@ -1,0 +1,8 @@
+dist/
+__pycache__/
+*.pyc
+
+# Local source texts and the tools that read them. Never publish.
+/docs/book/
+/docs/sources/
+/tools/

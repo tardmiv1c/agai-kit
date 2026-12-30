@@ -1,0 +1,28 @@
+# Role → model + default effort, per tool. The ONLY place where model names live.
+# (TOML instead of YAML: parsed with Python's stdlib tomllib, no dependencies.)
+# Product details: verify against the current official docs and `codex` / `claude` / `gemini` model lists (P-47).
+# Re-check when models change. Last verified: 2026-12-09 (codex: ~/.codex/models_cache.json).
+
+[claude]          # Claude Code; subagent `model:` accepts the aliases opus | sonnet | haiku
+sol      = { model = "opus",   effort = "high" }     # main session = orchestrator/parent
+terra    = { model = "sonnet", effort = "medium" }
+luna     = { model = "haiku",  effort = "low" }
+reviewer = { model = "opus",   effort = "high" }
+
+[codex]           # `codex exec -m <model> -c model_reasoning_effort=<effort>`
+sol      = { model = "gpt-6.2-sol",   effort = "high" }   # stronger option: gpt-6.2-astra
+terra    = { model = "gpt-6.1-terra", effort = "medium" }
+luna     = { model = "gpt-6-luna",    effort = "low" }
+reviewer = { model = "gpt-6.2-sol",   effort = "high" }
+
+[gemini]          # NOT VERIFIED: gemini CLI is not installed on this machine. Fill in before use.
+sol      = { model = "VERIFY-pro",        effort = "high" }
+terra    = { model = "VERIFY-flash",      effort = "medium" }
+luna     = { model = "VERIFY-flash-lite", effort = "low" }
+reviewer = { model = "VERIFY-pro",        effort = "high" }
+
+[policy]
+# Effort allowed per role (P/W-1). xhigh/max only for sol and reviewer, and only when the task file says so.
+max_effort = { sol = "max", reviewer = "xhigh", terra = "high", luna = "medium" }
+# Risk: high → review must be done by `reviewer`, never `luna`.
+high_risk_reviewer = "reviewer"
