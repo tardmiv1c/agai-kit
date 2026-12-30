@@ -211,3 +211,11 @@ cd ~/tools/agai-kit-<version>
 ```
 
 Expected result: all tests pass.
+
+---
+
+## Credits
+
+Author: [tardmiv1c](https://github.com/tardmiv1c). Developed with AI agents:
+- **Codex** (OpenAI): the concept, the book *AI Software Engineering* and the functional core approach that the kit is based on
+- **Claude Code** (Anthropic): the kit itself
