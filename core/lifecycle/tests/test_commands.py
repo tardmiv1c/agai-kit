@@ -82,6 +82,34 @@ def test_only_a_typed_command_counts(intake: Path) -> None:
     assert settings["hooks"]["UserPromptExpansion"][0]["matcher"] == "agk-approve|agk-waive|agk-adopt|agk-help"
 
 
+def test_codex_prompt_approval_and_continuation(intake: Path) -> None:
+    def submit(prompt: str) -> dict[str, object]:
+        payload = json.dumps({"hook_event_name": "UserPromptSubmit", "prompt": prompt})
+        result = run(intake, sys.executable, ".agai-kit/bin/ai-gate", "hook-codex-prompt", stdin=payload)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout) if result.stdout else {}
+
+    for prompt in ("How do I use agk-approve S0?", "Example:\nagk-approve S0", "agk-approve S0\nExtra text"):
+        assert submit(prompt) == {}
+    assert submit("agk-approve S9; echo injected")["decision"] == "block"
+    assert submit("agk-approve S1")["decision"] == "block"
+    assert not (intake / "docs/approvals.jsonl").exists()
+    result = context(submit("agk-approve S0"))
+    assert "APPROVED S0 by t" in result and "begin the next eligible stage" in result
+    assert "Current stage: S1" in gate(intake, "status").stdout
+
+
+def test_codex_hook_install_preserves_existing_hooks(repo: Path) -> None:  # noqa: F811
+    custom = {"hooks": [{"type": "command", "command": "my-local-hook"}]}
+    path = put(repo, ".codex/hooks.json", json.dumps({"hooks": {"UserPromptSubmit": [custom]}}))
+    commit_all(repo, "custom Codex hook")
+    assert kit(repo, "install", ".", "--tools", "codex").returncode == 0
+    assert kit(repo, "update", ".").returncode == 0
+    entries = json.loads(path.read_text())["hooks"]["UserPromptSubmit"]
+    assert len(entries) == 2 and entries[0] == custom
+    assert "hook-codex-prompt" in entries[1]["hooks"][0]["command"]
+
+
 def test_adopt_and_help(repo: Path) -> None:  # noqa: F811
     kit(repo, "install", ".", "--tools", "claude", "--existing")
     assert "/agk-adopt <reason>" in context(typed(repo, "agk-help"))

@@ -8,6 +8,7 @@
     ai-gate request-approval S1 | T-001 spec|plan|review    # agent: ask the human (proxy-approves in bench mode)
     ai-gate approve S1 --by NAME           # HUMAN ONLY: approve the current content (hash-pinned)
     ai-gate approve T-001 spec --by NAME
+    ai-gate approve S2 --accept-adrs ADR-001,ADR-002
     ai-gate waive S3 --by NAME --reason "…"   # HUMAN ONLY: explicit, recorded exception
     ai-gate adopt --by NAME --reason "…"   # HUMAN ONLY: accept agai.toml (existing code as baseline, process paths)
     ai-gate guard-edit PATH                # may this file be edited now? (used by hooks)
@@ -59,7 +60,7 @@ TASK_GATES: Final = ("spec", "plan", "review")
 PROCESS_PREFIXES: Final = ("docs/", "adr/", "tasks/", "specs/", "prototypes/")
 KIT_PATHS: Final = (
     "AGENTS.md", "PROJECT.md", "CLAUDE.md", "GEMINI.md", "README.md", ".gitignore", ".graphifyignore",
-    CONFIG, ".agai-kit/", ".ai-kit/", ".claude/", ".agents/", ".githooks/",
+    CONFIG, ".agai-kit/", ".ai-kit/", ".claude/", ".codex/hooks.json", ".agents/", ".githooks/",
     "templates/project/", "templates/sdlc/", "templates/task.md", "templates/adr.md",
 )  # ".ai-kit/" is the folder name before the rename; "agai-kit update" removes it
 TODO: Final = re.compile(r"\bTODO\b")
@@ -346,11 +347,13 @@ class Project:
         return str(art).replace("{milestone}", self.milestone()) if art else None
 
     # -- stage content
-    def stage_subject(self, stage: dict[str, object]) -> str:
+    def stage_subject(self, stage: dict[str, object], adr_updates: dict[Path, str] | None = None) -> str:
         art = self.artifact(stage)
         text = (self.read(art) or "") if art else ""
         if stage.get("include_adrs"):
-            text += "".join(p.read_text(encoding="utf-8") for p in sorted((self.root / "adr").glob("ADR-*.md")))
+            updates = adr_updates or {}
+            text += "".join(updates[path] if path in updates else path.read_text(encoding="utf-8")
+                            for path in sorted((self.root / "adr").glob("ADR-*.md")))
         if stage["id"] == "S5":
             text += "".join(self.task_subject(t, "review") for t in self.milestone_tasks())
         return text
@@ -359,7 +362,7 @@ class Project:
         art = self.artifact(self.stage(sid))
         return set(re.findall(pattern, strip_comments(self.read(art) or ""))) if art else set()
 
-    def stage_content_reasons(self, stage: dict[str, object]) -> list[str]:
+    def stage_content_reasons(self, stage: dict[str, object], adr_updates: dict[Path, str] | None = None) -> list[str]:
         sid = str(stage["id"])
         reasons: list[str] = []
         art = self.artifact(stage)
@@ -397,7 +400,8 @@ class Project:
                     reasons.append(f"requirements not traced here: {', '.join(missing)}")
             if stage.get("include_adrs"):
                 for p in sorted((self.root / "adr").glob("ADR-*.md")):
-                    if field(p.read_text(encoding="utf-8"), "Status") not in {"accepted", "superseded", "rejected", "deprecated"}:
+                    text = adr_updates[p] if adr_updates and p in adr_updates else p.read_text(encoding="utf-8")
+                    if field(text, "Status") not in {"accepted", "superseded", "rejected", "deprecated"}:
                         reasons.append(f"{p.name} is not decided (Status must be accepted/superseded/rejected/deprecated)")
             if stage.get("build_evidence"):
                 evidence = self.config["evidence"]
@@ -608,6 +612,34 @@ def subject_for(p: Project, target: str, gate: str | None) -> tuple[str, str, li
     return gate, sha(p.task_subject(target, gate)), p.unwritten(target, gate) + p.task_content_reasons(target, gate)
 
 
+def s2_adr_updates(p: Project, accepted_ids: list[str]) -> dict[Path, str]:
+    if not accepted_ids or any(not re.fullmatch(r"ADR-\d{3}", i) for i in accepted_ids):
+        raise SystemExit("ai-gate: list ADR IDs as ADR-001,ADR-002")
+    if len(accepted_ids) != len(set(accepted_ids)):
+        raise SystemExit("ai-gate: list each ADR ID once")
+    updates: dict[Path, str] = {}
+    for adr_id in accepted_ids:
+        matches = sorted((p.root / "adr").glob(f"{adr_id}-*.md"))
+        if len(matches) != 1 or matches[0].is_symlink():
+            raise SystemExit(f"ai-gate: {adr_id} must identify one regular ADR file")
+        path = matches[0]
+        text = path.read_text(encoding="utf-8")
+        status = field(text, "Status")
+        if status == "proposed":
+            updates[path] = re.sub(r"^Status:[ \t]*proposed[ \t]*$", "Status: accepted", text, count=1, flags=re.M)
+        elif status != "accepted":
+            raise SystemExit(f"ai-gate: {adr_id} is {status or 'missing a status'}; only proposed ADRs can be accepted")
+    return updates
+
+
+def approval_commands(p: Project, label: str, accept_adrs: str = "") -> None:
+    cli_label = label + (f" --accept-adrs {accept_adrs}" if accept_adrs else "")
+    print(f"READY for human approval: {label}\nSTOP and ask the human to review it and type:\n"
+          f"  /agk-approve {cli_label} (Claude Code)\n"
+          f"  agk-approve {cli_label} (Codex with the trusted agai-kit hook)\n"
+          f"  .agai-kit/bin/ai-gate approve {cli_label} (terminal)")
+
+
 def cmd_status(p: Project) -> int:
     cur, gates = p.current_stage()
     print(f"Profile: {p.profile() or '(not set)'}   Milestone: {p.milestone()}")
@@ -806,6 +838,9 @@ def prompt_args(command: str, text: str) -> list[str]:
     if target and target[0].startswith("T") and words and words[0].lower() in TASK_GATES:
         target.append(words.pop(0).lower())
     if command == "approve":
+        if target == ["S2"] and len(words) == 2 and words[0] == "--accept-adrs" and \
+                re.fullmatch(r"ADR-\d{3}(?:,ADR-\d{3})*", words[1]):
+            return ["approve", *target, *words]
         if words:
             raise SystemExit(f"Not understood: '{' '.join(words)}'. "
                              "Type /agk-approve, /agk-approve S1 or /agk-approve T-003 spec.")
@@ -815,19 +850,24 @@ def prompt_args(command: str, text: str) -> list[str]:
     return ["waive", *target, f"--reason={' '.join(words)}"]
 
 
-def cmd_hook_prompt(payload: str) -> int:
-    """UserPromptExpansion fires only for a command a human typed, so the decision is made here and not by the model.
-
-    Success goes to the model as context, and it carries on. Failure is shown to the human and stops the command.
-    """
+def cmd_hook_prompt(payload: str, event: str = "UserPromptExpansion") -> int:
+    """Handle a standalone approval submitted through the client's prompt hook."""
     data = json.loads(payload or "{}")
+    if data.get("hook_event_name") != event:
+        return 0
     typed = str(data.get("command_name", ""))
+    arguments = data.get("command_args", "")
+    if event == "UserPromptSubmit":
+        match = re.fullmatch(r"[ \t]*agk-approve(?:[ \t]+([^\r\n]*))?", str(data.get("prompt", "")))
+        if not match:
+            return 0
+        typed, arguments = "agk-approve", match.group(1) or ""
     command = typed.removeprefix("agk-")
-    if data.get("hook_event_name") != "UserPromptExpansion" or typed not in HUMAN_COMMANDS:
+    if typed not in HUMAN_COMMANDS:
         return 0
     calls = [["help"], ["status"]] if command == "help" else []
     try:
-        calls = calls or [prompt_args(command, data.get("command_args", ""))]
+        calls = calls or [prompt_args(command, arguments)]
         runs = [subprocess.run([sys.executable, __file__, *c], capture_output=True, text=True, check=False) for c in calls]
         failed = any(r.returncode for r in runs)
         text = "\n".join((r.stdout + r.stderr).strip() for r in runs)
@@ -836,7 +876,11 @@ def cmd_hook_prompt(payload: str) -> int:
     if failed:
         print(json.dumps({"decision": "block", "reason": text}))
     else:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptExpansion",
+        if event == "UserPromptSubmit":
+            text += ("\nHuman approval succeeded. Read AGENTS.md and use agk-drive. "
+                     "Run ai-gate status and begin the next eligible stage or task phase now. "
+                     "Continue until the next human gate or a real blocker. Never run an approval yourself.")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": event,
                                                  "additionalContext": f"ai-gate result:\n{text}"}}))
     return 0
 
@@ -882,6 +926,8 @@ def main() -> int:
         return 0
     if sys.argv[1] == "hook-prompt":
         return cmd_hook_prompt(sys.stdin.read())
+    if sys.argv[1] == "hook-codex-prompt":
+        return cmd_hook_prompt(sys.stdin.read(), "UserPromptSubmit")
     ap = argparse.ArgumentParser(prog="ai-gate", description="Lifecycle and task gates. Run without arguments for help.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
@@ -898,6 +944,8 @@ def main() -> int:
             sp.add_argument("--by")
         if name == "waive":
             sp.add_argument("--reason", required=True)
+        if name == "approve":
+            sp.add_argument("--accept-adrs", metavar="ADR-001,ADR-002")
     sp = sub.add_parser("guard-edit")
     sp.add_argument("path")
     sub.add_parser("hook-claude")
@@ -962,20 +1010,42 @@ def main() -> int:
         return 0 if g.ok else 1
 
     if args.cmd in {"request-approval", "approve", "waive"}:
+        adr_updates: dict[Path, str] = {}
         if args.cmd == "approve":
+            if args.accept_adrs is not None:
+                if args.target != "S2" or args.gate:
+                    raise SystemExit("ai-gate: --accept-adrs requires explicit S2 approval")
+                adr_updates = s2_adr_updates(p, args.accept_adrs.split(","))
             args.target, args.gate = pick(p, args.target, args.gate)
         if args.cmd != "request-approval":
             args.by = approver(p, args.by)
         gate, digest, reasons = subject_for(p, args.target, args.gate)
+        if args.cmd == "approve" and args.accept_adrs is not None:
+            stage = p.stage("S2")
+            reasons = p.stage_content_reasons(stage, adr_updates)
+            reasons += [f"{sid} must pass before S2" for sid in ("S0", "S1") if not p.stage_gate(p.stage(sid)).ok]
+            digest = sha(p.stage_subject(stage, adr_updates))
         label = f"{args.target}{' ' + gate if gate != 'stage' else ''}"
         if args.cmd == "waive":
             append_ledger(p, args.target, "waive", digest, args.by, args.reason, scope=gate)
             print(f"WAIVED {label} by {args.by}: {args.reason}")
             return 0
         if reasons:
+            if args.cmd == "request-approval" and args.target == "S2":
+                proposed = [path.name[:7] for path in sorted((root / "adr").glob("ADR-*.md"))
+                            if field(path.read_text(encoding="utf-8"), "Status") == "proposed"]
+                if proposed and all(p.stage_gate(p.stage(sid)).ok for sid in ("S0", "S1")):
+                    preview = s2_adr_updates(p, proposed)
+                    if not p.stage_content_reasons(p.stage("S2"), preview):
+                        approval_commands(p, label, ",".join(proposed))
+                        return 3
             print(f"NOT READY for approval: {label}\n" + "\n".join(f"  - {r}" for r in reasons))
             return 1
         if args.cmd == "approve":
+            for path, text in adr_updates.items():
+                path.write_text(text, encoding="utf-8")
+            if adr_updates and sha(p.stage_subject(p.stage("S2"))) != digest:
+                raise SystemExit("ai-gate: S2 changed during approval; review the current content and retry")
             append_ledger(p, args.target, gate, digest, args.by)
             print(f"APPROVED {label} by {args.by} (sha256 {digest[:12]})")
             return 0
@@ -983,8 +1053,7 @@ def main() -> int:
             append_ledger(p, args.target, gate, digest, "bench-proxy")
             print(f"APPROVED {label} by bench-proxy (benchmark mode)")
             return 0
-        print(f"READY for human approval: {label}\nSTOP and ask the human to review it and type:\n"
-              f"  /agk-approve {label}\n(outside Claude Code: .agai-kit/bin/ai-gate approve {label})")
+        approval_commands(p, label)
         return 3
 
     if args.cmd == "guard-edit":

@@ -49,7 +49,7 @@ def proj(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def walk_design(p: Path) -> None:
+def ready_architecture(p: Path) -> None:
     gate(p, "start", "S0")
     fill(p, "docs/00-intake.md", {"Profile: TODO": "Profile: standard"})
     approve(p, "S0")
@@ -59,6 +59,10 @@ def walk_design(p: Path) -> None:
     gate(p, "start", "S2")
     fill(p, "docs/02-architecture.md", {"Review verdict: PENDING": "Review verdict: PASS",
                                         "| NFR-1 | TODO |": "| NFR-1 | x |\n| NFR-2 | x |\n| NFR-3 | x |\n| NFR-4 | x |\n| NFR-5 | x |"})
+
+
+def walk_design(p: Path) -> None:
+    ready_architecture(p)
     approve(p, "S2")
     gate(p, "start", "S3")
     fill(p, "docs/03-quality.md", {"Review verdict: PENDING": "Review verdict: PASS"})
@@ -68,6 +72,28 @@ def walk_design(p: Path) -> None:
     task = (p / "templates" / "task.md").read_text(encoding="utf-8")
     (p / "tasks" / "T-001-demo.md").write_text(task.replace("T-NNN-short-name", "T-001-demo"), encoding="utf-8")
     approve(p, "S4")
+
+
+def test_s2_approval_can_accept_explicit_adrs_and_pin_the_result(proj: Path) -> None:
+    ready_architecture(proj)
+    adr_files = [proj / "adr" / f"ADR-00{i}-example.md" for i in (1, 2)]
+    for path in adr_files:
+        path.write_text("# Example\n\nStatus: proposed\n", encoding="utf-8")
+    ledger = proj / "docs/approvals.jsonl"
+    before = ledger.read_text(encoding="utf-8")
+    request = gate(proj, "request-approval", "S2")
+    assert request.returncode == 3 and "--accept-adrs ADR-001,ADR-002" in request.stdout
+    for ids in ("ADR-001", "ADR-001,ADR-123", "ADR-001,ADR-001"):
+        assert gate(proj, "approve", "S2", "--accept-adrs", ids).returncode != 0
+    assert all("Status: proposed" in path.read_text(encoding="utf-8") for path in adr_files)
+    assert ledger.read_text(encoding="utf-8") == before
+
+    approve(proj, "S2", "--accept-adrs", "ADR-001,ADR-002")
+    assert all("Status: accepted" in path.read_text(encoding="utf-8") for path in adr_files)
+    assert gate(proj, "check", "S2").returncode == 0
+    assert "Current stage: S3" in gate(proj, "status").stdout
+    adr_files[0].write_text("# Revised\n\nStatus: accepted\n", encoding="utf-8")
+    assert gate(proj, "check", "S2").returncode == 1
 
 
 def make_task_ready(p: Path) -> None:

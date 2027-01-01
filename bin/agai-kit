@@ -16,6 +16,7 @@ Ownership:
     .githooks/pre-commit, kit skills in .claude/skills and .agents/skills, .claude/agents/{terra,luna,reviewer}.md
   merged:
     .claude/settings.json (permission lists are unioned; git push/commit follow agai.toml; everything else is kept)
+    .codex/hooks.json (the agai-kit prompt hook is added alongside existing hooks)
   project-owned (created once, never overwritten; .gitignore only gets missing lines appended):
     PROJECT.md, agai.toml, tasks/, adr/, .graphifyignore, .githooks/post-commit, .githooks/pre-commit.local
 """
@@ -335,6 +336,25 @@ def plan_claude(plan: Plan) -> None:
     plan_settings(plan)
 
 
+def plan_codex(plan: Plan) -> None:
+    rel = ".codex/hooks.json"
+    path = plan.project / rel
+    if path.is_symlink() or not path.parent.resolve().is_relative_to(plan.project.resolve()):
+        plan.blockers.append(f"{rel}: merge the Codex hook into the linked configuration manually")
+        return
+    command = 'python3 "$(git rev-parse --show-toplevel)/.agai-kit/bin/ai-gate" hook-codex-prompt'
+    handler = {"type": "command", "command": command, "timeout": 15}
+    try:
+        current = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        entries = current.setdefault("hooks", {}).setdefault("UserPromptSubmit", [])
+        if not any(hook.get("command") == command for entry in entries for hook in entry.get("hooks", [])):
+            entries.append({"hooks": [handler]})
+    except (ValueError, AttributeError, TypeError) as exc:
+        plan.blockers.append(f"{rel}: cannot merge Codex hooks ({exc})")
+        return
+    plan.own[rel] = ((json.dumps(current, indent=2, ensure_ascii=False) + "\n").encode(), False)
+
+
 def plan_common(plan: Plan, tools: tuple[str, ...], existing: bool) -> None:
     project, version = plan.project, kit_version()
     hooks = ADAPTERS / "common" / "githooks"
@@ -433,6 +453,8 @@ def make_plan(project: Path, tools: tuple[str, ...], *, existing: bool, take_ove
     plan_common(plan, tools, existing)
     if "claude" in tools:
         plan_claude(plan)
+    if "codex" in tools:
+        plan_codex(plan)
     if "codex" in tools or "gemini" in tools:
         plan.add_tree(CORE / "skills", ".agents/skills")
     if "gemini" in tools:

@@ -10,7 +10,8 @@ You **never** approve anything yourself. You never run `ai-gate approve`, `waive
 
 ## Each time
 1. Run `.agai-kit/bin/ai-gate status` and read the current stage and its blocking reasons. Tell the user in 2–3 lines where the project is.
-   - When human approval is pending, end with the exact command for the current tool. In Claude Code, use `/agk-approve S1` for an S1 approval. In Codex and other terminal workflows, direct the human to run `.agai-kit/bin/ai-gate approve S1` themselves from the project root.
+   - When human approval is pending, give the exact command printed by `request-approval` for the current tool. In Claude Code, this is `/agk-approve S1` for an S1 approval. In Codex with the trusted agai-kit prompt hook, this is `agk-approve S1` in chat, without a slash. In a terminal or without the hook, use `.agai-kit/bin/ai-gate approve S1` from the project root. Preserve any printed `--accept-adrs` argument.
+   - When a successful approval arrives from the prompt hook or the human's shell, verify it with `ai-gate status` and begin the next eligible stage or task phase in that same turn. A successful approval is a continuation signal even without an accompanying question. If the repository does not confirm success, report the current blocker.
    - When a user supplies a plan or requirements as an attachment, identify the earliest stage whose document the attachment changes and follow the change-control procedure below when that document is already approved. Use the attachment to draft the stage documents. Confirm gate status through `ai-gate`, which requires a matching ledger entry for the repository content.
    - If status says the project is not adopted: help the user review `agai.toml`, then STOP and ask them to type `/agk-adopt <reason>`.
    - If status says the project already has code but is in mode "new": ask the user which it is before any S0 question. For a project in development they type `/agk-adopt <reason>`, which also switches the mode. Never edit `mode` yourself.
@@ -40,7 +41,7 @@ You **never** approve anything yourself. You never run `ai-gate approve`, `waive
 7. Run `.agai-kit/bin/ai-gate request-approval <S>`.
    - On READY: give the user a short summary of the document (decisions, open questions, risks), then STOP with the exact approval command for the current tool.
    - On NOT READY: go back to step 5.
-8. In the next session, ai-gate shows the stage as PASS, and `agk-drive` continues with the next stage.
+8. On successful human approval, run `ai-gate status` and continue with its next open stage. When a terminal approval runs outside the chat and the client does not forward its result, the prompt hook is the one-step path that carries the approval and continuation in the same turn.
 
 ## Stage-specific rules
 - **S0**: the user chooses the profile (`lite`/`standard`/`critical`). It decides which sections are mandatory and how strict reviews are. In `critical`, every task gets the `reviewer` role.

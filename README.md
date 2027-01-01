@@ -124,12 +124,14 @@ When a stage or task is ready, the agent stops and tells you what to type. Revie
 ```
 
 Your name comes from `git config user.name`. In Claude Code, the slash commands are handled by a hook when you type them.
-When working with Codex, run the approval command yourself in a terminal from the project root. For example:
+In Codex, review and trust the installed agai-kit hook in `/hooks`, then type `agk-approve S0` as a standalone chat message. The hook runs the approval and the agent continues in the same turn. Clients without the hook can use these commands from the project's terminal:
 
 ```sh
 .agai-kit/bin/ai-gate approve S0
 .agai-kit/bin/ai-gate approve T-003 plan
 ```
+
+When S2 includes proposed ADRs, `request-approval S2` lists them explicitly in the command, for example `agk-approve S2 --accept-adrs ADR-001,ADR-002` in Codex. Review the decisions before using that command.
 
 The agent can run `.agai-kit/bin/ai-gate request-approval` to check readiness. A plan you attach or describe as approved can guide the stage and task documents. To open a gate, review and approve the corresponding repository document so the ledger records the hash of that exact content.
 
