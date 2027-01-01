@@ -123,8 +123,15 @@ When a stage or task is ready, the agent stops and tells you what to type. Revie
 /agk-approve T-003        the next gate of a task: its spec, then its plan, then its review
 ```
 
-Your name comes from `git config user.name`. The agent cannot run these commands: a hook handles them only when you type them.
-In a terminal, or with Codex, use `.agai-kit/bin/ai-gate approve` with the same arguments.
+Your name comes from `git config user.name`. In Claude Code, the slash commands are handled by a hook when you type them.
+When working with Codex, run the approval command yourself in a terminal from the project root. For example:
+
+```sh
+.agai-kit/bin/ai-gate approve S0
+.agai-kit/bin/ai-gate approve T-003 plan
+```
+
+The agent can run `.agai-kit/bin/ai-gate request-approval` to check readiness. A plan you attach or describe as approved can guide the stage and task documents. To open a gate, review and approve the corresponding repository document so the ledger records the hash of that exact content.
 
 - **If you disagree,** do not approve. Tell the agent what to change.
 - **An approval is tied to the exact content.** If an approved document changes later, the approval no longer counts. That stage and every later one must be approved again, so no change slips through unnoticed.

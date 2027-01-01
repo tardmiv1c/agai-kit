@@ -10,7 +10,8 @@ You **never** approve anything yourself. You never run `ai-gate approve`, `waive
 
 ## Each time
 1. Run `.agai-kit/bin/ai-gate status` and read the current stage and its blocking reasons. Tell the user in 2–3 lines where the project is.
-   - Always end with the one thing the user can type next, for example `/agk-approve S1`. Do not make them assemble a command.
+   - When human approval is pending, end with the exact command for the current tool. In Claude Code, use `/agk-approve S1` for an S1 approval. In Codex and other terminal workflows, direct the human to run `.agai-kit/bin/ai-gate approve S1` themselves from the project root.
+   - When a user supplies a plan or requirements as an attachment, identify the earliest stage whose document the attachment changes and follow the change-control procedure below when that document is already approved. Use the attachment to draft the stage documents. Confirm gate status through `ai-gate`, which requires a matching ledger entry for the repository content.
    - If status says the project is not adopted: help the user review `agai.toml`, then STOP and ask them to type `/agk-adopt <reason>`.
    - If status says the project already has code but is in mode "new": ask the user which it is before any S0 question. For a project in development they type `/agk-adopt <reason>`, which also switches the mode. Never edit `mode` yourself.
    - If status warns about the size of a document: propose moving closed history to `docs/archive/`. Do it only when the user agrees, because editing an approved document voids its approval.
@@ -37,8 +38,7 @@ You **never** approve anything yourself. You never run `ai-gate approve`, `waive
    - On BLOCK: fix the document, then review again.
    - After 2 BLOCKs: STOP and show the findings to the user.
 7. Run `.agai-kit/bin/ai-gate request-approval <S>`.
-   - On READY: give the user a short summary of the document (decisions, open questions, risks), then STOP with the exact command:
-     `/agk-approve <S>`
+   - On READY: give the user a short summary of the document (decisions, open questions, risks), then STOP with the exact approval command for the current tool.
    - On NOT READY: go back to step 5.
 8. In the next session, ai-gate shows the stage as PASS, and `agk-drive` continues with the next stage.
 
