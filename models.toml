@@ -4,15 +4,15 @@
 # Re-check when models change. Last verified: 2026-12-09 (codex: ~/.codex/models_cache.json).
 
 [claude]          # Claude Code; subagent `model:` accepts the aliases opus | sonnet | haiku
-sol      = { model = "opus",   effort = "high" }     # main session = orchestrator/parent
+sol      = { model = "opus",   effort = "high" }
 terra    = { model = "sonnet", effort = "medium" }
-luna     = { model = "haiku",  effort = "low" }
+luna     = { model = "haiku",  effort = "low" }      # interactive router and mechanical work
 reviewer = { model = "opus",   effort = "high" }
 
 [codex]           # `codex exec -m <model> -c model_reasoning_effort=<effort>`
 sol      = { model = "gpt-6.2-sol",   effort = "high" }   # stronger option: gpt-6.2-astra
 terra    = { model = "gpt-6.1-terra", effort = "medium" }
-luna     = { model = "gpt-6-luna",    effort = "low" }
+luna     = { model = "gpt-6-luna",    effort = "low" } # interactive router and mechanical work
 reviewer = { model = "gpt-6.2-sol",   effort = "high" }
 
 [gemini]          # NOT VERIFIED: gemini CLI is not installed on this machine. Fill in before use.

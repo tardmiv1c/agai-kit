@@ -28,9 +28,9 @@ Roles are abstract. `.agai-kit/models.toml` maps each role to a concrete model a
 
 | Role | Work |
 |---|---|
-| **sol** | analysis, planning, architecture/ADR, task creation and decomposition, hard debugging, blockers, repo-wide design, parent/orchestrator |
+| **sol** | analysis, planning, architecture/ADR, task creation and decomposition, hard debugging, blockers, repo-wide design |
 | **terra** | substantial implementation, non-trivial fixes, significant refactoring, complex tests |
-| **luna** | simple/mechanical changes, tests/lint/format, minor fixes, small docs, commit/push only when explicitly allowed |
+| **luna** | interactive routing, simple/mechanical changes, tests/lint/format, minor fixes, small docs, commit/push only when explicitly allowed |
 | **reviewer** | independent read-only review: PASS/BLOCK with evidence (P-40). Mandatory for high-risk areas: auth, data/migrations, secrets, real-time paths, security |
 | **human** | every decision in §8 |
 
@@ -38,6 +38,7 @@ Roles are abstract. `.agai-kit/models.toml` maps each role to a concrete model a
 - `Risk: high` raises the **reviewer**, not the implementer. Mechanical work in a high-risk task still goes to luna.
 - Split a plan step into role-sized handoffs: judgment work to terra, mechanical work (gate and regression runs, boundary checks, check reports, one-sentence LOW fixes) to luna.
 - A subagent is defined by delegation, not by model size (P-41).
+- In Codex and Claude Code, the main `agk-drive` session uses the **luna** model to route work. It checks gates, owns the conversation and dispatches bounded work from `NEXT` or the current stage. It calls **sol** for planning and judgment. A delegated luna doing mechanical work does not acquire the parent's authority to delegate.
 
 ## 2. Repository state (W-2)
 

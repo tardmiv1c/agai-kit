@@ -43,7 +43,7 @@ KIT: Final = Path(__file__).resolve().parents[1]
 CORE: Final = KIT / "core"
 ADAPTERS: Final = KIT / "adapters"
 TOOLS: Final = ("claude", "codex", "gemini")
-ROLE_AGENTS: Final = ("terra", "luna", "reviewer")
+ROLE_AGENTS: Final = ("sol", "terra", "luna", "reviewer")
 GATE: Final = runpy.run_path(str(KIT / "bin" / "ai-gate"), run_name="ai_gate")   # one definition of "existing project"
 LEDGER: Final[str] = GATE["LEDGER"]
 
@@ -353,6 +353,18 @@ def plan_codex(plan: Plan) -> None:
         plan.blockers.append(f"{rel}: cannot merge Codex hooks ({exc})")
         return
     plan.own[rel] = ((json.dumps(current, indent=2, ensure_ascii=False) + "\n").encode(), False)
+    models = tomllib.loads((KIT / "models.toml").read_text(encoding="utf-8"))
+    for role in ROLE_AGENTS:
+        template = (ADAPTERS / "claude" / "agents" / f"{role}.md").read_text(encoding="utf-8")
+        header, instructions = template.split("\n---\n", 1)
+        description = next(line.removeprefix("description: ") for line in header.splitlines()
+                           if line.startswith("description: "))
+        fields = {"name": role, "description": description, "model": models["codex"][role]["model"],
+                  "developer_instructions": instructions.strip()}
+        # Omit model_reasoning_effort so NEXT EFFORT can override the role default at spawn time.
+        plan.add(f".codex/agents/{role}.toml", "".join(
+            f"{key} = {json.dumps(value, ensure_ascii=False)}\n" for key, value in fields.items()
+        ))
 
 
 def plan_common(plan: Plan, tools: tuple[str, ...], existing: bool) -> None:

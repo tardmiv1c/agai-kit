@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""ai-next: run the next phase of a task with the model its handoff asks for.
+"""ai-next: start the Luna router or run the next phase of a task.
 
-Reads the NEXT block from tasks/T-NNN-*.md (## Handoff), maps the role to a model and effort
-through .agai-kit/models.toml, and runs the chosen CLI headless. Product-specific CLI flags are
-in build_command(); verify them against the current docs (P-47).
+With a task, reads its NEXT handoff and runs the chosen CLI headlessly. Without one, starts
+an interactive drive session. Both modes take their model mapping from .agai-kit/models.toml.
+Verify product-specific CLI flags against the current docs (P-47).
 
+    ai-next --tool codex                 # interactive Luna router
+    ai-next --tool claude                # interactive Luna router
     ai-next T-001 --tool codex            # one phase
     ai-next T-001 --tool codex --loop 4   # repeat until a human gate, no progress, or 4 phases
     ai-next T-001 --tool gemini --dry-run # print the command only
@@ -92,6 +94,17 @@ def build_command(tool: str, target: Target, prompt: str) -> tuple[str, ...]:
             raise ValueError(f"unsupported tool {tool}")
 
 
+def router_command(tool: str, target: Target) -> tuple[str, ...]:
+    """Product example: launch an interactive drive session with the Luna model."""
+    match tool:
+        case "codex":
+            return ("codex", "-m", target.model, "-c", f'model_reasoning_effort="{target.effort}"', "agk-drive")
+        case "claude":
+            return ("claude", "--model", target.model, "--effort", target.effort, "/agk-drive")
+        case _:
+            raise ValueError(f"no interactive router for {tool}")
+
+
 # ----------------------------------------------------------------- shell
 
 
@@ -107,14 +120,27 @@ def find_task(root: Path, task: str) -> Path:
 
 def main() -> int:
     ap = argparse.ArgumentParser(prog="ai-next", description=__doc__.split("\n\n")[0])
-    ap.add_argument("task")
+    ap.add_argument("task", nargs="?", help="task ID or path; omit to start the interactive Luna router")
     ap.add_argument("--tool", choices=("codex", "claude", "gemini"), required=True)
     ap.add_argument("--loop", type=int, default=1, help="max phases to run (default 1)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+    if args.task is None and (args.tool == "gemini" or args.loop != 1):
+        ap.error("a task is required for Gemini and for --loop")
 
     root = Path.cwd()
     models = tomllib.loads((root / ".agai-kit" / "models.toml").read_text(encoding="utf-8"))
+    if args.task is None:
+        target = resolve(Handoff("luna", "routing", "", "agk-drive"), args.tool, models)
+        if isinstance(target, str):
+            print(f"ai-next: {target}", file=sys.stderr)
+            return 1
+        cmd = router_command(args.tool, target)
+        if args.dry_run:
+            print(shlex.join(cmd))
+            return 0
+        return subprocess.run(cmd, cwd=root, check=False).returncode
+
     path = find_task(root, args.task)
     previous: Handoff | None = None
     for i in range(1, args.loop + 1):

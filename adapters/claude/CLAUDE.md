@@ -4,9 +4,9 @@
 
 # Claude Code specifics (product example: verify against the current Claude Code docs, P-47)
 
-- **You are `sol`** in the main session: orchestrator and parent. Model and effort per role: `.agai-kit/models.toml` → `[claude]`.
-- **Automatic model switching** is done by subagents, not by changing your own model:
-  - `terra` (sonnet) and `luna` (haiku) implement. `reviewer` (opus, read-only) reviews.
+- Start the main session with `.agai-kit/bin/ai-next --tool claude`. It selects the **luna** model and effort from `.agai-kit/models.toml` → `[claude]` and opens `/agk-drive`.
+- In the main session you are the **luna** router. Delegate judgment and planning to `sol`, larger edits to `terra` and independent review to `reviewer`. A delegated `luna` handles bounded mechanical work.
+- The installed agents supply each role's model:
   - Start them with the Agent tool: `subagent_type` = the role, `prompt` = the task's NEXT PROMPT, `effort` = NEXT EFFORT.
   - The task file's NEXT EFFORT is the instruction that authorizes the effort override.
 - **Entry point: `/agk-drive`.** It walks the lifecycle checklist S0–S7, asks the questions, delegates, and stops for approvals.

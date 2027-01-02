@@ -9,9 +9,9 @@ It is not tied to any project or AI tool. Claude Code, Codex and Gemini are supp
 **Self-contained:** using it needs none of the source documents. Everything an agent needs is in the kit.
 
 ## How it works: one guided, enforced flow
-1. **`/agk-drive`**: the main agent (sol) walks the lifecycle checklist for any IT system:
+1. **`agk-drive`**: the main session uses luna to route work through the lifecycle checklist:
    **S0 Intake → S1 Requirements → S2 Architecture → S3 Quality/Security/Ops → S4 Plan → S5 Build → S6 Release → S7 Operate**.
-   At each stage it asks you the stage's questions, writes the document, delegates the formal drafting (terra) and an independent review (reviewer), and runs the gate check.
+   At each stage it asks the questions, delegates planning to sol, drafting to terra and independent review to reviewer, then runs the gate check.
 2. **You approve** by typing `/agk-approve`. Agents are forbidden to approve.
    The approval pins the document's sha256. Editing the document later voids the approval and re-closes every later gate.
 3. **S5 Build**: the same loop per task: spec → plan → implement → check → review. Your approvals are needed for the spec, the plan and the review. Models switch automatically by role (`/agk-run-task`).
@@ -35,14 +35,14 @@ It is not tied to any project or AI tool. Claude Code, Codex and Gemini are supp
 | `models.toml` | role → model + effort, per tool (the only place model names live) |
 | `adapters/` | claude (CLAUDE.md, role subagents, settings, human-only commands `/agk-approve` `/agk-waive` `/agk-adopt` `/agk-help`), codex, gemini, common (PROJECT template, graph hook) |
 | `bin/agai-kit` | `install <project> --tools claude,codex,gemini` / `update <project>` |
-| `bin/ai-next` | runs the next phase of a task headless with the model its handoff names (Codex/Gemini/Claude) |
+| `bin/ai-next` | starts the interactive Luna router (Codex/Claude) or runs the next phase headlessly (Codex/Gemini/Claude) |
 | `bench/` | the 2×2 benchmark, used as the reference point for the adoption decision |
 
 ## Use
 ```sh
 ~/agai-kit/bin/agai-kit install ~/myproject --tools claude,codex   # then fill in PROJECT.md
-# Claude Code:  /agk-drive            (and approve with /agk-approve; help: /agk-help)
-# Codex:        .agai-kit/bin/ai-next T-001 --tool codex --loop 4
+# Claude Code:  .agai-kit/bin/ai-next --tool claude
+# Codex:        .agai-kit/bin/ai-next --tool codex
 ~/agai-kit/bin/agai-kit update ~/myproject                         # after changing the kit
 ```
 

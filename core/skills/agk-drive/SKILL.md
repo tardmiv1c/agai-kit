@@ -3,10 +3,12 @@ name: agk-drive
 description: The main entry point. Walk the project through its lifecycle checklist (S0 intake → S1 requirements → S2 architecture → S3 quality/security → S4 plan → S5 build → S6 release → S7 operate) for any IT system - ask the user the stage's questions, delegate drafting and review to subagents, run the deterministic gate checks, and stop for human approval. Use at the start of every session, when the user says "drive", "continue", "what next", "start a project", or describes a new system.
 ---
 
-# agk-drive: the lifecycle walker (you are **sol**, the main agent)
+# agk-drive: the lifecycle walker
 
 The checklist lives in `.agai-kit/lifecycle.toml`. The judge is `.agai-kit/bin/ai-gate`, a deterministic script; its result is final.
 You **never** approve anything yourself. You never run `ai-gate approve`, `waive` or `adopt`, or start another agent to do it, and you never edit `docs/approvals.jsonl` (P-50).
+
+In Codex and Claude Code, the main session is the **luna** router. It checks gates, asks the human for decisions, and verifies each delegated result. For a stage without a task handoff, use `agk-delegation-contract` and the role defaults in `.agai-kit/models.toml`. Give each specialist one bounded assignment. Keep the conversation and all further delegation in the main session.
 
 ## Each time
 1. Run `.agai-kit/bin/ai-gate status` and read the current stage and its blocking reasons. Tell the user in 2–3 lines where the project is.
@@ -23,7 +25,7 @@ You **never** approve anything yourself. You never run `ai-gate approve`, `waive
 
 ## Stage procedure (S0–S4, S6)
 1. Run `.agai-kit/bin/ai-gate start <S>`, which creates the document from its template if it is missing. Then `.agai-kit/bin/ai-gate questions <S>`.
-2. **Find what is already known.** Read the earlier approved stage documents and PROJECT.md. For an existing system, delegate a read-only subagent (skill `agk-delegation-contract`) to draft the current state from the code and graph (`graphify query/explain`).
+2. **Find what is already known.** Read the earlier approved stage documents and PROJECT.md. For an existing system, ask **sol** for a bounded read-only assessment from the code and graph (`graphify query/explain`). Route requirements tradeoffs, architecture, milestone planning, and blockers that require judgment to **sol**, then bring any unresolved questions to the human.
 3. **Ask the user only what is still unknown.**
    - At most 4 questions at a time; in Claude Code use the AskUserQuestion tool.
    - Offer concrete options and mark a recommended one when there is a sensible default.
@@ -31,7 +33,7 @@ You **never** approve anything yourself. You never run `ai-gate approve`, `waive
    - **Never invent an answer.** If something stays unknown, write it under `## Open questions` and say which later stage needs it.
 4. **Write the document.**
    - Record the answers in the stage sections.
-   - For larger formalization work, delegate to `terra` with a delegation contract: input = the stage document path + the earlier approved documents; output = the formal sections (FR/NFR tables, traceability, ADR drafts); write access = that one document and `adr/` only.
+   - For larger formalization work, delegate to **terra** with a delegation contract: input = the stage document path + the earlier approved documents; output = the formal sections (FR/NFR tables and traceability); write access = that one stage document. Delegate ADRs and task creation to **sol** with their own allowed paths.
    - Small documents you write yourself (P-46).
 5. Run `.agai-kit/bin/ai-gate check <S>` and fix every content reason. If the fix needs information, go back to step 3.
 6. **Independent review** for stages with `review = true`:

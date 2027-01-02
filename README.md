@@ -64,10 +64,10 @@ It shows every change and asks before writing. For scripts, use the explicit for
 - Installed as `new` by mistake? Type `/agk-adopt <reason>`. While no stage is approved, it also switches `agai.toml` to `existing` and lists the plan and decision documents it finds.
 - List the tasks of the current milestone in `docs/04-plan.md` under `## Current milestone`.
 
-**Step 3.** Commit the installed files. List them explicitly. `.agents` exists only when `codex` or `gemini` was selected; drop it from the command otherwise.
+**Step 3.** Commit the installed files. List them explicitly. Omit `.codex` if Codex was not selected, and omit `.agents` if neither Codex nor Gemini was selected.
 
 ```sh
-git add AGENTS.md CLAUDE.md PROJECT.md agai.toml .agai-kit .claude .agents .githooks templates tasks adr .gitignore .graphifyignore
+git add AGENTS.md CLAUDE.md PROJECT.md agai.toml .agai-kit .claude .codex .agents .githooks templates tasks adr .gitignore .graphifyignore
 git commit -m "Install agai-kit"
 ```
 
@@ -77,17 +77,23 @@ git commit -m "Install agai-kit"
 
 ### Claude Code
 
-Open Claude Code in the project folder and type:
+From the project folder, start the interactive Luna router:
 
-```
-/agk-drive
+```sh
+.agai-kit/bin/ai-next --tool claude
 ```
 
-The agent finds the current stage and starts asking questions. Type `/agk-drive` at the start of every new session; it continues where you left off.
+The launcher opens `/agk-drive` and resumes at the current stage. In the same session, type `/agk-drive` to continue. When a gate needs a decision, the router shows the changes or findings, the checks, and the available commands.
 
 ### Codex
 
-Open Codex in the project folder and say: "use the drive skill". Codex reads the rules from `AGENTS.md`. To run the next phase of a task with the model its handoff asks for:
+From the project folder, start the interactive Luna router:
+
+```sh
+.agai-kit/bin/ai-next --tool codex
+```
+
+Codex reads `AGENTS.md` and uses the installed role agents. To run just the next phase of a task with the model and effort named in the handoff:
 
 ```sh
 .agai-kit/bin/ai-next T-001 --tool codex
@@ -209,12 +215,12 @@ CI finds skipped checks. It does not prove who approved: anyone who can push can
 ## 10. Models
 
 `.agai-kit/models.toml` maps each role to a model:
-- `sol`: main agent, planning
+- `sol`: requirements, architecture, planning and blockers
 - `terra`: main implementation
-- `luna`: simple work and checks
+- `luna`: interactive routing, simple work and checks
 - `reviewer`: reviews
 
-The agent switches models by role and task complexity on its own. To change the models for all projects, edit `models.toml` in the kit and run `agai-kit update`.
+The Luna router delegates one phase at a time and verifies the result against the task file and gate. To change the role models for all projects, edit `models.toml` in the kit and run `agai-kit update`.
 
 ## 11. Verifying the kit (for installers)
 

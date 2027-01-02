@@ -1,4 +1,4 @@
-# Project lifecycle: the checklist the main agent (sol) walks through, stage by stage.
+# Project lifecycle: the checklist the main router walks through, stage by stage.
 # Deterministic checks are done by `.agai-kit/bin/ai-gate`. A stage passes only when:
 #   all of its checks pass  AND  a human ran `ai-gate approve <stage>` on the current content (hash-pinned).
 # Editing an approved artifact invalidates its approval, and every later stage is blocked until it is re-approved.

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 KIT = Path(__file__).resolve().parents[3]
@@ -57,3 +59,41 @@ def test_update_resets_missing_hooks_folder(tmp_path: Path) -> None:
     r = _kit(p, "update", ".")
     assert r.returncode == 0, r.stderr
     assert _git(p, "config", "--get", "core.hooksPath") == ".githooks"
+
+
+def test_install_and_launch_luna_router_for_both_clients(tmp_path: Path) -> None:
+    _git(tmp_path, "init", "-q")
+    installed = _kit(tmp_path, "install", ".", "--tools", "claude,codex")
+    assert installed.returncode == 0, installed.stderr
+
+    models = tomllib.loads((tmp_path / ".agai-kit/models.toml").read_text(encoding="utf-8"))
+    for role in ("sol", "terra", "luna", "reviewer"):
+        codex_agent = tomllib.loads((tmp_path / f".codex/agents/{role}.toml").read_text(encoding="utf-8"))
+        assert codex_agent["name"] == role
+        assert codex_agent["model"] == models["codex"][role]["model"]
+        assert codex_agent["developer_instructions"]
+        assert "model_reasoning_effort" not in codex_agent
+        claude_agent = (tmp_path / f".claude/agents/{role}.md").read_text(encoding="utf-8")
+        assert f"model: {models['claude'][role]['model']}\n" in claude_agent
+
+    def dry_run(*args: str) -> list[str]:
+        result = subprocess.run([sys.executable, ".agai-kit/bin/ai-next", *args, "--dry-run"],
+                                cwd=tmp_path, text=True, capture_output=True, check=False)
+        assert result.returncode == 0, result.stderr
+        return shlex.split(result.stdout.splitlines()[-1].removeprefix("  $ "))
+
+    codex = models["codex"]["luna"]
+    claude = models["claude"]["luna"]
+    assert dry_run("--tool", "codex") == [
+        "codex", "-m", codex["model"], "-c", f'model_reasoning_effort="{codex["effort"]}"', "agk-drive",
+    ]
+    assert dry_run("--tool", "claude") == [
+        "claude", "--model", claude["model"], "--effort", claude["effort"], "/agk-drive",
+    ]
+    (tmp_path / "tasks/T-001-test.md").write_text(
+        "## Handoff\nNEXT MODEL: terra\nNEXT PHASE: implementation\nNEXT EFFORT: medium\nNEXT PROMPT:\nDo the phase.\n",
+        encoding="utf-8",
+    )
+    assert dry_run("T-001", "--tool", "codex")[:4] == ["codex", "exec", "-m", models["codex"]["terra"]["model"]]
+    assert dry_run("T-001", "--tool", "claude") == ["claude", "-p", "--model", models["claude"]["terra"]["model"],
+                                                  "Do the phase."]

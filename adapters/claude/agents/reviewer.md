@@ -20,5 +20,5 @@ Bash is for read-only commands only: `git diff`, `git status`, `git log`, and th
    - security issues, which go under NOT CHECKED if you did not verify them
    - regressions
    - style violations in core packages
-5. Verdict: `PASS` or `BLOCK`. Write it to the task's Review section. A BLOCK hands off to sol (planning) or to terra/luna (bounded revision), per skill `agk-revision`.
-6. A PASS is not approval. The handoff after PASS is `NEXT MODEL: human` for the review decision (P-50).
+5. Verdict: `PASS` or `BLOCK`. Record it in the task's Review section when the contract permits that write. Otherwise return the verdict and evidence to the router.
+6. Return control to the router for the human decision in both cases. Use `NEXT MODEL: human` if writing the review handoff (P-50).
